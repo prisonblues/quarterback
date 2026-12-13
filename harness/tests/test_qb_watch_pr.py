@@ -305,3 +305,53 @@ def test_a_failed_comment_read_does_not_discard_the_status_news(monkeypatch):
     watch, report, _ = w.read_pass("o", "n", 1, seen(), set(), 10.0**9)
     assert "the branch now conflicts with its base" in report.lines
     assert watch.counts == ""  # not advanced: the comments are read again next pass
+
+
+@pytest.mark.parametrize(
+    "change",
+    [
+        {"host": "enterprise.example"},
+        {"repository": "other/project"},
+        {"number": 2},
+        {"watching": False},
+        {"watching": "true"},
+    ],
+)
+def test_t3_requires_exact_watch(monkeypatch, change):
+    monkeypatch.delenv("GH_HOST", raising=False)
+    pr = dict(host="github.com", repository="org/project", number=1, watching=True)
+    row = dict(threadId="thread", pullRequests=[pr])
+    monkeypatch.setattr(
+        w.subprocess, "run", lambda *a, **kw: subprocess.CompletedProcess([], 0, json.dumps([row]))
+    )
+    assert not w.t3_watching(".", "other", "org/project", 1)
+    assert w.t3_watching(".", "thread", "Org/Project", 1)
+    pr.update(change)
+    assert not w.t3_watching(".", "thread", "org/project", 1)
+
+
+def test_t3_watch_hands_back_to_github(monkeypatch, tmp_path):
+    monkeypatch.setenv("T3CODE_THREAD_ID", "thread")
+    monkeypatch.delenv("QUARTERBACK_T3_DISABLED", raising=False)
+    monkeypatch.setattr(sys, "argv", ["qb-watch-pr", "1", "--repo", "org/project"])
+    monkeypatch.setattr(w, "state_path", lambda *_: tmp_path / "state")
+    events = []
+
+    def watching(*args):
+        events.append(args)
+        return len(events) == 1
+
+    monkeypatch.setattr(w, "t3_watching", watching)
+    monkeypatch.setattr(w.time, "sleep", lambda _: events.append("sleep"))
+    monkeypatch.setattr(w, "read_pass", lambda *_: (None, None, "MERGED"))
+    assert w.main() == 0
+    check = (".", "thread", "org/project", 1)
+    assert events == [check, "sleep", check]
+
+
+def test_t3_unavailable_falls_back(monkeypatch):
+    def unavailable(*a, **kw):
+        raise subprocess.TimeoutExpired("t3", 15)
+
+    monkeypatch.setattr(w.subprocess, "run", unavailable)
+    assert not w.t3_watching(".", "thread", "org/project", 1)

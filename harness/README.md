@@ -5780,3 +5780,33 @@ lives in `~/.cache/qb-watch-pr/`, so a restart does not re-announce. The decisio
 function, `evaluate`, tested without GitHub in `harness/tests/test_qb_watch_pr.py`. It takes no
 automatic "ignore my own comments" filter, because every agent posts as the human's GitHub
 account; use `--ignore-author` for a bot.
+
+### T3 Code coordination (#886)
+
+When T3 supplies `T3CODE_THREAD_ID`, `qb-watch-pr` checks the local project's
+`t3 thread list --json` before each GitHub read. It yields while that thread
+reports an active watch for the same github.com repository and PR number.
+It checks again at the normal interval and resumes on missing or unreadable
+watch data. Use `--t3-project PATH --t3-thread ID` for an explicit association.
+Set `QUARTERBACK_T3_DISABLED=1` on a host to skip T3 integration entirely.
+
+For opt-in presence, install the local Python package in `mcp/` and run one
+bridge per thread on a host already configured with `QUARTERBACK_BASE_URL`
+and `QUARTERBACK_TOKEN`. Use a stable local environment name across resumes.
+
+```sh
+qb-t3 --environment zeus --project /path/to/project --thread THREAD_ID \
+  --repo owner/name --worktree /absolute/checkout --issue 123
+```
+
+The bridge checks the checkout root and origin on each pass. It polls every
+30 seconds, releases on a terminal or idle state, and lets the lease expire
+after 120 seconds without renewal. Use `--once` for one pass. The optional
+issue number enables advisory conflict warnings. No exclusive claim is taken.
+Only run this for threads without a native presence hook.
+
+T3 0.1.16's list command omits subagents and worktree paths. Supply the
+checkout explicitly. Codex, Claude and Antigravity use the same list reader
+for visible threads. Provider-specific hook deduplication and delegated child
+tracking are still pending. The bridge does not sync conversations, spawn
+agents, or send notifications. Independent review and landing rules still apply.
