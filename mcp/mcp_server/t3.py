@@ -6,6 +6,7 @@ process, working directory or connected UI client cannot identify a thread.
 
 import hashlib
 import json
+import os
 from dataclasses import dataclass, field
 
 from .gitctx import head_context, repo_slug
@@ -63,3 +64,12 @@ class ThreadRegistry:
             "branch": context["branch"],
             "title": "T3 Code",
         }
+
+
+def scoped_session() -> str | None:
+    """Only set the environment name on a provider scoped to one T3 thread."""
+    environment = os.getenv("QUARTERBACK_T3_ENVIRONMENT", "")
+    thread = os.getenv("T3CODE_THREAD_ID", "")
+    if not environment.strip() or not thread.strip() or os.getenv("QUARTERBACK_T3_DISABLED") == "1":
+        return None
+    return ThreadRegistry(environment).session(thread)

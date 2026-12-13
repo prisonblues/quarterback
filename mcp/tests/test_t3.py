@@ -122,3 +122,29 @@ class TestBridge(TestCase):
                 client.close()
         self.assertNotEqual(keys[0], keys[1])
         self.assertEqual(keys[0], keys[2])
+
+    @patch("mcp_server.t3_bridge._read")
+    def test_child_requires_parent_project_and_checkout(self, read):
+        from mcp_server.t3_bridge import snapshot
+
+        parents = [{"threadId": "p", "projectId": "local"}]
+        row = dict(
+            threadId="child",
+            projectId="local",
+            parentThreadId="p",
+            relationshipToParent="subagent",
+            worktreePath="/tree",
+            status="running",
+        )
+        read.side_effect = [parents, {"thread": row}]
+        self.assertEqual(snapshot(".", "child", parent="p", root="/tree"), ("running", False))
+        read.assert_called_with("show", "--messages", "0", "child")
+        for change in (
+            dict(projectId="remote"),
+            dict(parentThreadId="someone"),
+            dict(worktreePath="/other"),
+            dict(threadId="another"),
+        ):
+            read.side_effect = [parents, {"thread": {**row, **change}}]
+            with self.assertRaises((PermissionError, ValueError)):
+                snapshot(".", "child", parent="p", root="/tree")

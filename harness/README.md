@@ -5803,10 +5803,25 @@ The bridge checks the checkout root and origin on each pass. It polls every
 30 seconds, releases on a terminal or idle state, and lets the lease expire
 after 120 seconds without renewal. Use `--once` for one pass. The optional
 issue number enables advisory conflict warnings. No exclusive claim is taken.
-Only run this for threads without a native presence hook.
+If a provider has its own hook, use the same environment name in
+`QUARTERBACK_T3_ENVIRONMENT` and the same `T3CODE_THREAD_ID` for the hook
+and MCP server. Set these only for a provider process dedicated to that
+thread. Never pin one thread ID on a multiplexed server. Without a reliable
+mapping, use one presence source per thread. The hook and bridge renew the
+same lease. Provider exits leave it to the bridge or expiry so a handoff
+doesn't end the logical thread.
+
+The hook skips prompt summaries and transcript uploads whenever it sees
+`T3CODE_THREAD_ID`. MCP conversation transfers are disabled in that context.
+Keep using T3 for history, execution, delegation and parent wakeups.
 
 T3 0.1.16's list command omits subagents and worktree paths. Supply the
-checkout explicitly. Codex, Claude and Antigravity use the same list reader
-for visible threads. Provider-specific hook deduplication and delegated child
-tracking are still pending. The bridge does not sync conversations, spawn
-agents, or send notifications. Independent review and landing rules still apply.
+checkout explicitly. For a known child or fork, add `--parent PARENT_ID`.
+The bridge requests zero messages, checks the parent and project, and
+compares the child's worktree when T3 reports one. It uses the parent's
+opaque board session as a reference. Automatic child discovery is pending.
+
+Codex, Claude and Antigravity use the same list reader for visible threads.
+Native hook coverage depends on what the provider passes to its subprocesses.
+GUI and headless provider launches still need live verification. Independent
+review and landing rules apply in every mode.

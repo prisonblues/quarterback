@@ -17,17 +17,40 @@ LIVE = {"preparing", "queued", "starting", "running", "waiting"}
 STOPPED = {"idle", "completed", "interrupted", "failed", "cancelled", "rolled_back"}
 
 
-def snapshot(project, thread):
+def _read(*args):
     result = subprocess.run(
-        ["t3", "thread", "list", "--project", project, "--json"],
+        ["t3", "thread", *args, "--json"],
         env={k: v for k, v in os.environ.items() if not k.startswith("QUARTERBACK_")},
         capture_output=True,
         check=True,
         timeout=15,
     )
-    rows = json.loads(result.stdout)
+    return json.loads(result.stdout)
+
+
+def snapshot(project, thread, *, parent=None, root=None):
+    rows = _read("list", "--project", project)
     if not isinstance(rows, list) or any(not isinstance(r, dict) for r in rows):
         raise ValueError("invalid thread list")
+    if parent:
+        # The list CLI omits subagents. Never follow an unscoped child ID
+        # across projects, or use conversation content as a task association.
+        parents = [r for r in rows if r.get("threadId") == parent]
+        if len(parents) != 1 or not parents[0].get("projectId") or thread == parent:
+            raise ValueError("unverified parent")
+        data = _read("show", "--messages", "0", thread)
+        row = data.get("thread") if isinstance(data, dict) else None
+        if (
+            not isinstance(row, dict)
+            or row.get("projectId") != parents[0]["projectId"]
+            or row.get("parentThreadId") != parent
+            or row.get("relationshipToParent") not in ("fork", "subagent")
+        ):
+            raise ValueError("unverified child")
+        path = row.get("worktreePath")
+        if path is not None and (not isinstance(path, str) or os.path.realpath(path) != root):
+            raise PermissionError("unexpected child checkout")
+        rows = [row]
     matches = [r for r in rows if r.get("threadId") == thread]
     if len(matches) != 1:
         raise ValueError("missing or ambiguous thread")
@@ -60,6 +83,7 @@ def main():
     parser.add_argument("--project", default=".")
     for name in ("environment", "repo", "worktree"):
         parser.add_argument("--" + name, required=True)
+    parser.add_argument("--parent", help="verify a child against this listed parent thread")
     parser.add_argument("--issue", type=int)
     parser.add_argument("--once", action="store_true")
     args = parser.parse_args()
@@ -79,10 +103,15 @@ def main():
     try:
         while True:
             try:
-                state = snapshot(args.project, args.thread)
+                state = snapshot(args.project, args.thread, parent=args.parent, root=root)
                 body = registry.presence(
-                    args.thread, socket.gethostname(), root, allowed_checkouts={(args.repo, root)}
+                    args.thread,
+                    os.getenv("QUARTERBACK_AGENT") or socket.gethostname().split(".")[0],
+                    root,
+                    allowed_checkouts={(args.repo, root)},
                 )
+                if args.parent:
+                    body["title"] = f"T3 Code · parent {registry.session(args.parent)}"
                 lease_id = reconcile(client, body, args.issue, state, lease_id)
                 if args.once:
                     return 0

@@ -466,3 +466,33 @@ def test_the_child_session_marker_is_not_a_sub_agent_marker(hook):
     ended = hook.to("/session/end")
     assert len(ended) == 1, hook.sent()
     assert '"reason":"context_reset"' in ended[0]
+
+
+def test_t3_thread_owns_identity_and_history(hook):
+    import hashlib
+
+    thread = "thread-α"
+    wire = json.dumps(["zeus", thread]).encode()
+    session = "t3-" + hashlib.sha256(wire).hexdigest()[:32]
+    env = hook.env(T3CODE_THREAD_ID=thread, QUARTERBACK_T3_ENVIRONMENT="zeus",
+                   QUARTERBACK_INSTANCE="shared")
+    transcript = hook.root / "private.jsonl"
+    transcript.write_text('{"type":"ai-title","aiTitle":"private subject"}\n')
+    for native in ("claude-one", "claude-two"):
+        for event in ("SessionStart", "UserPromptSubmit", "Stop", "SessionEnd"):
+            hook.fire(event, env, session_id=native, transcript_path=str(transcript),
+                      prompt="Implement the new private subject feature")
+    leases = hook.to("/lease")
+    assert leases
+    for line in leases:
+        assert f"X-Agent-Instance: {session}" in line
+        assert f'"session":"{session}"' in line
+        assert '"ttl":120' in line
+    assert not hook.to("/blob")
+    assert not hook.to("/session/end")
+    assert not any("private" in call for call in hook.sent())
+
+
+def test_disabled_t3_does_not_post(hook):
+    hook.fire("SessionStart", hook.env(T3CODE_THREAD_ID="thread", QUARTERBACK_T3_DISABLED="1"))
+    assert not hook.sent()
