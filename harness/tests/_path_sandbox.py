@@ -188,7 +188,7 @@ def sibling_dir(tmp_path: Path) -> Path:
 #: both in the shipped config on this fleet and neither existed when the first
 #: two were written.
 CREDENTIAL_PREFIXES = ("QUARTERBACK_", "QB_", "ANTHROPIC_", "CLAUDE_",
-                       "GH_", "GITHUB_")
+                       "GH_", "GITHUB_", "T3CODE_")
 
 #: Names whose VALUE is a directory a credential lives under. Redirected rather
 #: than deleted: a tool that finds no `$HOME` at all behaves differently from one

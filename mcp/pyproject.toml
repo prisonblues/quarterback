@@ -44,6 +44,7 @@ dev = [
 # shim in harness/bin puts it on PATH, and it accepts a leading literal `board`
 # so a one-line `board) exec qb-board "$@"` arm in `qb` is all that is needed.
 qb-board = "mcp_server.board.__main__:main"
+qb-t3 = "mcp_server.t3_bridge:main"
 
 [build-system]
 requires = ["hatchling"]

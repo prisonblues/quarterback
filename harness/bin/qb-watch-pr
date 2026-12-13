@@ -376,6 +376,33 @@ def _read_pass(owner: str, name: str, number: int, watch: Watch | None, ignored:
     return nxt, report, "OPEN"
 
 
+def t3_watching(project: str, thread: str, repo: str, number: int) -> bool:
+    """Only a positive, task-specific observation can suppress this pass."""
+    if os.getenv("GH_HOST", "github.com").lower() != "github.com":
+        return False
+    try:
+        result = subprocess.run(
+            ["t3", "thread", "list", "--project", project, "--json"],
+            env={k: v for k, v in os.environ.items() if not k.startswith("QUARTERBACK_")},
+            capture_output=True,
+            check=True,
+            timeout=15,
+        )
+        rows = json.loads(result.stdout)
+        return any(
+            pr.get("host") == "github.com"
+            and str(pr.get("repository")).lower() == repo.lower()
+            and pr.get("number") == number
+            and pr.get("watching") is True
+            for row in rows
+            if row.get("threadId") == thread
+            for pr in row.get("pullRequests", [])
+        )
+    except (OSError, subprocess.SubprocessError, ValueError, TypeError, AttributeError):
+        print("T3 watcher status unavailable. Using GitHub.", file=sys.stderr)
+        return False
+
+
 def watch_loop(args: argparse.Namespace) -> int:
     owner, name = args.repo.split("/")
     path = state_path(args.repo, args.pr)
@@ -385,6 +412,13 @@ def watch_loop(args: argparse.Namespace) -> int:
         watch.wakes = 0  # restarting is how you resume after the cap
     failures = limited = 0
     while True:
+        if getattr(args, "t3_thread", None) and t3_watching(
+            args.t3_project, args.t3_thread, args.repo, args.pr
+        ):
+            if args.once:
+                return 0
+            time.sleep(args.interval)
+            continue
         try:
             watch, report, state = read_pass(owner, name, args.pr, watch, ignored, time.time())
             failures = limited = 0
@@ -467,7 +501,15 @@ def main() -> int:
     p.add_argument("--once", action="store_true", help="one pass, then exit")
     p.add_argument("--ignore-author", action="append", default=[], metavar="LOGIN",
                    help="do not wake for this account's comments (repeatable)")  # fmt: skip
+    p.add_argument("--t3-project", help="local T3 project path or id")
+    p.add_argument("--t3-thread", help="only defer to this thread's verified PR watch")
     args = p.parse_args()
+    args.t3_thread = args.t3_thread or os.getenv("T3CODE_THREAD_ID", "").strip()
+    if args.t3_project and not args.t3_thread:
+        p.error("--t3-project requires a T3 thread")
+    args.t3_project = args.t3_project or "."
+    if os.getenv("QUARTERBACK_T3_DISABLED") == "1":
+        args.t3_thread = None
     args.repo = args.repo or resolve_repo()
     return watch_loop(args)
 

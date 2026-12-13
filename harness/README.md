@@ -5780,3 +5780,48 @@ lives in `~/.cache/qb-watch-pr/`, so a restart does not re-announce. The decisio
 function, `evaluate`, tested without GitHub in `harness/tests/test_qb_watch_pr.py`. It takes no
 automatic "ignore my own comments" filter, because every agent posts as the human's GitHub
 account; use `--ignore-author` for a bot.
+
+### T3 Code coordination (#886)
+
+When T3 supplies `T3CODE_THREAD_ID`, `qb-watch-pr` checks the local project's
+`t3 thread list --json` before each GitHub read. It yields while that thread
+reports an active watch for the same github.com repository and PR number.
+It checks again at the normal interval and resumes on missing or unreadable
+watch data. Use `--t3-project PATH --t3-thread ID` for an explicit association.
+Set `QUARTERBACK_T3_DISABLED=1` on a host to skip T3 integration entirely.
+
+For opt-in presence, install the local Python package in `mcp/` and run one
+bridge per thread on a host already configured with `QUARTERBACK_BASE_URL`
+and `QUARTERBACK_TOKEN`. Use a stable local environment name across resumes.
+
+```sh
+qb-t3 --environment zeus --project /path/to/project --thread THREAD_ID \
+  --repo owner/name --worktree /absolute/checkout --issue 123
+```
+
+The bridge checks the checkout root and origin on each pass. It polls every
+30 seconds, releases on a terminal or idle state, and lets the lease expire
+after 120 seconds without renewal. Use `--once` for one pass. The optional
+issue number enables advisory conflict warnings. No exclusive claim is taken.
+If a provider has its own hook, use the same environment name in
+`QUARTERBACK_T3_ENVIRONMENT` and the same `T3CODE_THREAD_ID` for the hook
+and MCP server. Set these only for a provider process dedicated to that
+thread. Never pin one thread ID on a multiplexed server. Without a reliable
+mapping, use one presence source per thread. The hook and bridge renew the
+same lease. Provider exits leave it to the bridge or expiry so a handoff
+doesn't end the logical thread.
+
+The hook skips prompt summaries and transcript uploads whenever it sees
+`T3CODE_THREAD_ID`. MCP conversation transfers are disabled in that context.
+Keep using T3 for history, execution, delegation and parent wakeups.
+
+T3 0.1.16's list command omits subagents and worktree paths. Supply the
+checkout explicitly. For a known child or fork, add `--parent PARENT_ID`.
+The bridge requests zero messages, checks the parent and project, and
+compares the child's worktree when T3 reports one. It uses the parent's
+opaque board session as a reference. Automatic child discovery is pending.
+
+Codex, Claude and Antigravity use the same list reader for visible threads.
+Native hook coverage depends on what the provider passes to its subprocesses.
+GUI and headless provider launches still need live verification. Independent
+review and landing rules apply in every mode.

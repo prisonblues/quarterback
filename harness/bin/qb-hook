@@ -197,6 +197,21 @@ _boardless_exit() {
   exit 0
 }
 
+# T3 owns the conversation even when board integration is disabled.
+t3_thread=""; t3_session=""
+if [[ ${T3CODE_THREAD_ID:-} =~ [^[:space:]] ]]; then
+  [ "${QUARTERBACK_T3_DISABLED:-}" != 1 ] || _boardless_exit
+  t3_thread=$T3CODE_THREAD_ID
+  # The opt-in environment name is for a thread-scoped provider only.
+  # Match ThreadRegistry.session's JSON framing including the comma space.
+  if [[ ${QUARTERBACK_T3_ENVIRONMENT:-} =~ [^[:space:]] ]]; then
+    frame=$(jq -anc --arg e "$QUARTERBACK_T3_ENVIRONMENT" --arg t "$t3_thread" '$e, $t') || _boardless_exit
+    digest=$(printf '[%s, %s]' "${frame%%$'\n'*}" "${frame#*$'\n'}" | sha256sum) || _boardless_exit
+    t3_session="t3-${digest:0:32}"
+    [ "$EVENT" != SessionEnd ] || exit 0
+  fi
+fi
+
 [ -n "${QUARTERBACK_BASE_URL:-}" ] || _boardless_exit   # unconfigured → never a guess
 command -v curl >/dev/null 2>&1 || _boardless_exit
 
@@ -404,6 +419,7 @@ if [ "$EVENT" = "PostToolUse" ]; then
       (.session_id // ""),
       (.prompt_id // "")' 2>/dev/null)
   [ -n "$sid" ] || exit 0
+  [ -z "$t3_session" ] || sid=$t3_session
   # Heartbeat. Above the early exit, because the exit is the common case and a
   # beacon that only ticked on the rare ones would call a busy session stalled.
   # A sub-agent's tool calls count: the parent is working precisely because its
@@ -421,6 +437,9 @@ sid=$(printf '%s' "$IN" | jq -r '.session_id // empty' 2>/dev/null)
 cwd=$(printf '%s' "$IN" | jq -r '.cwd // empty' 2>/dev/null)
 tp=$(printf '%s'  "$IN" | jq -r '.transcript_path // empty' 2>/dev/null)
 [ -n "$sid" ] || exit 0
+
+[ -z "$t3_session" ] || sid=$t3_session
+[ -z "$t3_thread" ] || tp=""
 
 # WHY this session started: `startup | resume | clear | compact | fork`. Claude
 # Code has always put it in the SessionStart payload and this hook has never read
@@ -590,7 +609,9 @@ fi
 # events' lease/record payloads — skip the jq passes for the frequent Task-tool
 # PreToolUse/PostToolUse events, which carry no transcript context.
 title=""; recap=""; model=""
-case "$EVENT" in SessionStart|Stop|SessionEnd)
+case "${t3_thread:+t3}:$EVENT" in
+t3:*) title="T3 Code" ;;
+:SessionStart|:Stop|:SessionEnd)
   if [ -n "$tp" ] && [ -r "$tp" ]; then
     title=$(jq -rR 'fromjson? | select(.type=="ai-title") | .aiTitle' "$tp" 2>/dev/null | tail -1)
     recap=$(jq -rR 'fromjson? | select(.isCompactSummary==true)
@@ -654,6 +675,7 @@ INSTANCE=$(_key_slug "${QUARTERBACK_INSTANCE:-${sid:0:8}}")
 # posting as the bare machine, while qb-mcp went on sending the session prefix.
 # One agent, two identities, which is this issue arriving by a second road.
 [ -n "$INSTANCE" ] || INSTANCE=$(_key_slug "${sid:0:8}")
+[ -z "$t3_session" ] || INSTANCE=$t3_session
 IDENT="$AGENT${INSTANCE:+/$INSTANCE}"
 
 _auth=(-H "Authorization: Bearer $TOK")
@@ -668,7 +690,8 @@ _auth=(-H "Authorization: Bearer $TOK")
 # qb-env decides the name, and it is the only thing that does — see the reasoning
 # there, including why an unset QUARTERBACK_INSTANCE must send nothing rather than
 # ask for the hex fragment INSTANCE falls back to.
-_name_req=$(qb_requested_name)
+_name_req=""
+[ -n "$t3_session" ] || _name_req=$(qb_requested_name)
 [ -n "$_name_req" ] && _auth+=(-H "X-Agent-Name: $_name_req")
 _json=(-H 'Content-Type: application/json')
 
@@ -753,11 +776,12 @@ _lease() {  # claim OR renew (same device re-claim == renew, per the API), carry
   # verdict both survive one call. A 409 is counted as the board answering — a lease
   # conflict says somebody else holds it, which is news about the lease and not about
   # quarterback being reachable — while a 401 or a 500 is not, and used to read `ok`.
-  local out code body
+  local out code body ttl=1800
+  [ -z "$t3_session" ] || ttl=120
   out=$(curl -sS --max-time 6 "${_auth[@]}" "${_json[@]}" -X POST "$BASE/lease" \
        -d "$(jq -nc --arg s "$sid" --arg d "$AGENT" --arg c "$cwd" --arg repo "$repo" --arg br "$branch" \
                  --arg t "$title" --arg r "$recap" --arg m "$model" --arg st "$STATE_NOW" \
-             "{session:\$s, device:\$d, ttl:1800} + $(_opt) + (if \$repo!=\"\" then {repo:\$repo} else {} end) + (if \$br!=\"\" then {branch:\$br} else {} end) + (if \$st!=\"\" then {state:\$st} else {} end)")" \
+             "{session:\$s, device:\$d, ttl:$ttl} + $(_opt) + (if \$repo!=\"\" then {repo:\$repo} else {} end) + (if \$br!=\"\" then {branch:\$br} else {} end) + (if \$st!=\"\" then {state:\$st} else {} end)")" \
        -w '\n%{http_code}' 2>/dev/null) || out=""
   code="${out##*$'\n'}"; body="${out%$'\n'*}"
   if _http_ok "$code" || [ "$code" = 409 ]; then _health ok; else _health down; fi
@@ -1572,13 +1596,15 @@ case "$EVENT" in
     if [ -n "${TMUX:-}" ] && [ -n "${TMUX_PANE:-}" ]; then
       ( tmux set-option -p -t "$TMUX_PANE" @qb_session "$sid" ) >/dev/null 2>&1 &
     fi
-    _supersede_previous
+    [ -n "$t3_session" ] || _supersede_previous
     # `waiting`, not `working`: the session exists and nothing has been asked of
     # it yet. A seat started by qb-seats submits its brief within the second and
     # flips to working on its own, so the honest value here costs nothing.
     _state waiting
     _lease
-    _post presence "started${repo:+ on $repo}${branch:+ @ $branch}"
+    if [ -z "$t3_session" ] || _throttle "t3-start-$sid" 120; then
+      _post presence "started${repo:+ on $repo}${branch:+ @ $branch}"
+    fi
     # Stale-checkout note (v2.8), first: it's surfaced before any work starts,
     # which is the only moment it saves a wasted build. Merged with the occupancy
     # note below into one injection.
@@ -1709,7 +1735,7 @@ case "$EVENT" in
     # the `working` state, and presence is not a claim.
     declared=""
     if [ -n "$prompt" ]; then
-      if _declares_work "$prompt"; then
+      if [ -z "$t3_thread" ] && _declares_work "$prompt"; then
         declared=1
         recap=$(printf '%s' "$prompt" | tr '\n' ' ' | cut -c1-300)
       fi
@@ -1869,6 +1895,7 @@ case "$EVENT" in
     # protocol guarantee). Otherwise Post can't end the subagent it opened.
     aid=$(printf '%s' "$IN" | jq -j '.session_id, (.tool_input | walk(if type=="object" then to_entries|sort_by(.key)|from_entries else . end) | tojson)' 2>/dev/null | sha256sum | cut -c1-16)
     label=$(printf '%s' "$IN" | jq -r '.tool_input | ((.subagent_type // "agent") + ": " + (.description // ""))' 2>/dev/null | cut -c1-80)
+    [ -z "$t3_thread" ] || label="T3 subagent"
     curl -sS --max-time 5 "${_auth[@]}" "${_json[@]}" -X POST "$BASE/subagent" \
       -d "$(jq -nc --arg s "$sid" --arg a "$aid" --arg l "$label" --arg c "$cwd" --arg d "$AGENT" \
             '{parent_session:$s, agent_id:$a, label:$l, cwd:$c, device:$d, ttl:1800}')" \

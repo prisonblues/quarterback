@@ -305,3 +305,20 @@ def test_no_key_at_all_sends_no_header():
     client_none, seen_none = _client(key=lambda: None)
     client_none.whoami()
     assert "X-Agent-Key" not in seen_none[0].headers
+
+
+def test_t3_scoped_provider_uses_bridge_identity(srv, monkeypatch):
+    from mcp_server.t3 import ThreadRegistry
+
+    monkeypatch.setenv("T3CODE_THREAD_ID", "thread")
+    monkeypatch.setenv("QUARTERBACK_T3_ENVIRONMENT", "zeus")
+    monkeypatch.setenv("QUARTERBACK_INSTANCE", "shared")
+    monkeypatch.delenv("QUARTERBACK_T3_DISABLED", raising=False)
+    assert srv.resolve_session() == srv.resolve_key() == ThreadRegistry("zeus").session("thread")
+    assert srv.resolve_requested_name() is None
+    with pytest.raises(srv.ToolError, match="T3 owns"):
+        srv.push_session(None, "thread", "private")
+    with pytest.raises(srv.ToolError, match="T3 owns"):
+        srv.pull_session(None, "sha")
+    monkeypatch.delenv("QUARTERBACK_T3_ENVIRONMENT")
+    assert srv.resolve_key() == "shared"

@@ -37,6 +37,7 @@ from mcp_server.gitctx import (
     upstream_contains,
 )
 from mcp_server.pane import key_slug, pane_session
+from mcp_server.t3 import scoped_session
 
 # How much of the caller's history to send with a sync check. Deep enough that a
 # checkout idle for a while still matches a publish it already holds.
@@ -116,6 +117,8 @@ def resolve_key() -> str:
     carried the dead id. The nonce is still cached, for the reason above; only
     the part that has an answer to move to moves.
     """
+    if thread := scoped_session():
+        return thread
     explicit = key_slug(os.environ.get("QUARTERBACK_INSTANCE", ""))
     if explicit:
         return explicit
@@ -128,6 +131,8 @@ def resolve_requested_name() -> str | None:
     A request, not an override: the board honours it when free on this machine
     and quietly picks something else when another agent already answers to it.
     """
+    if scoped_session():
+        return None
     return _name(os.environ.get("QUARTERBACK_INSTANCE", ""))
 
 
@@ -152,7 +157,8 @@ def resolve_session() -> str | None:
     back the claims stamped with the session it names, and after the second reset
     in a terminal none of them were.
     """
-    return (pane_session()
+    return (scoped_session()
+            or pane_session()
             or os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
             or None)
 
@@ -2401,6 +2407,8 @@ def push_session(ctx: Context, session: str, jsonl: str) -> dict:
 
     Returns the handoff result including the stored blob's sha (`latest_blob`).
     """
+    if os.getenv("T3CODE_THREAD_ID", "").strip():
+        raise ToolError("T3 owns this thread's conversation history. Use a T3 handoff.")
     client = _get_client(ctx)
     try:
         blob = client.put_blob(jsonl.encode("utf-8"))
@@ -2430,6 +2438,8 @@ def pull_session(ctx: Context, sha: str) -> dict:
 
     Returns {"jsonl": <text>}. Claim the lease first so it isn't a hot session.
     """
+    if os.getenv("T3CODE_THREAD_ID", "").strip():
+        raise ToolError("T3 owns this thread's conversation history. Use a T3 handoff.")
     try:
         content = _get_client(ctx).get_blob(sha)
     except httpx.HTTPStatusError as e:
