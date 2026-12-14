@@ -65,6 +65,9 @@ qb = _load("qb_bump", "qb-bump")
 # fixtures
 # --------------------------------------------------------------------------- #
 
+real_release_guard = qb.release_guard
+
+
 @pytest.fixture(autouse=True)
 def _hermetic(monkeypatch, tmp_path):
     """No global git config, no site config and no real cache dir reaches these tests.
@@ -73,6 +76,7 @@ def _hermetic(monkeypatch, tmp_path):
     `$XDG_CACHE_HOME/quarterback/harness-bump`, and a suite that used the real one
     would overwrite the proposal a person on this machine is about to apply.
     """
+    monkeypatch.setattr(qb, "release_guard", lambda *_: True)
     monkeypatch.setenv("GIT_CONFIG_GLOBAL", str(tmp_path / "gitconfig"))
     monkeypatch.setenv("GIT_CONFIG_SYSTEM", str(tmp_path / "gitconfig-system"))
     monkeypatch.setenv("QUARTERBACK_CONFIG", str(tmp_path / "no-such-config"))
@@ -2002,3 +2006,36 @@ def test_apply_twice_in_a_row_is_the_ordinary_thing_it_looks_like(consumer_repo,
     assert _git(consumer_repo, "status", "--porcelain").split() == ["M", "flake.lock"]
     assert qb.main(["--repo", str(quarterback_repo), "--apply", "--no-announce"]) == 0
     assert len(execd) == 2, "the second run switched too, rather than refusing"
+
+
+@pytest.mark.parametrize("built,live,override,expected", [
+    ("26.05", "26.05", False, 3),
+    ("26.11", "26.05", False, 3),
+    ("26.05", "26.11", False, 3),
+    ("26.11", "26.11", False, 0),
+    ("27.05", "27.05", False, 0),
+    ("26.05", "26.05", True, 0),
+    ("invalid", "26.11", True, 3),
+    ("26.11", "", True, 3),
+])
+def test_release_guard_before_lock_or_switch(prepared, consumer_repo, tmp_path, monkeypatch,
+                                            built, live, override, expected):
+    from dataclasses import replace
+
+    active = tmp_path / "active"
+    active.write_text("26.11.20261205.c8885d2")
+    (tmp_path / "nixos-version").write_text(built + ".20261202.02c2b5b")
+    proposal = replace(prepared, out_path=str(tmp_path))
+    monkeypatch.setattr(qb, "load", lambda: proposal)
+    monkeypatch.setattr(qb, "release_guard", real_release_guard)
+    monkeypatch.setattr(qb, "ACTIVE_VERSION", active)
+    monkeypatch.setattr(qb, "nix", lambda *a, **kw: (0 if live else 1, live, ""))
+    monkeypatch.setattr(sys.stdin, "isatty", lambda: True)
+    switches = []
+    monkeypatch.setattr(qb.os, "execvp", lambda f, args: switches.append(args))
+    args = ["--apply", "--cached", "--no-wrapper"]
+    if override:
+        args.append("--allow-downgrade")
+    assert qb.main(args) == expected
+    assert len(switches) == (1 if expected == 0 else 0)
+    assert (consumer_repo / "flake.lock").read_text() == _lock(("a" if expected else "b") * 40)

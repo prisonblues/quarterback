@@ -4779,6 +4779,15 @@ qb-bump --no-wrapper        # switch with `sudo nixos-rebuild`, not this host's 
 #   exit 4  the bump does not build — refused to propose it
 ```
 
+**Release check before switching.** On every `--apply`, including `--cached`
+and `--dry-run`, the tool compares the active NixOS release with both the
+prepared system and the current fleet checkout evaluated with the proposed
+lock. If either target is older, it exits 3 before writing the lock. Check
+the fleet branch and pins first. For a deliberate rollback only, add
+`--allow-downgrade` to that invocation. An unreadable release or failed
+evaluation still stops the switch. This check compares release lines such
+as 26.05 and 26.11, not individual driver or package revisions.
+
 **It says what it is doing.** Two `git fetch`es, a `qb-doctor`, a scan, a `nix flake
 update` and a whole NixOS build used to run without printing one word until the last of
 them finished — which on a box that has to compile is forty minutes of a cursor and no
