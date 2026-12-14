@@ -1560,8 +1560,49 @@ def switch_command(proposal: Proposal, cfg: dict[str, str] | None = None,
     return explicit, why, " ".join(explicit)
 
 
+ACTIVE_VERSION = Path("/run/current-system/nixos-version")
+
+
+def release_number(version: str) -> tuple[int, int]:
+    """Compare release lines, ignoring the date, revision and label suffix."""
+    match = re.match(r"^(\d{2})\.(05|11)(?:[.\s-]|$)", version.strip())
+    if not match:
+        raise ValueError("unrecognised NixOS release")
+    return int(match[1]), int(match[2])
+
+
+def release_guard(proposal: Proposal, allow_downgrade: bool) -> bool:
+    """Check both the built closure and the flake that switch will evaluate."""
+    try:
+        active = release_number(ACTIVE_VERSION.read_text())
+        built = release_number((Path(proposal.out_path) / "nixos-version").read_text())
+        rc, out, _ = nix("eval", "--raw", "--offline", "--no-write-lock-file",
+                         "--reference-lock-file", str(CACHE / "flake.lock"),
+                         f"{proposal.flake}#nixosConfigurations.{proposal.attr}"
+                         ".config.system.nixos.release", timeout=120)
+        if rc:
+            raise ValueError("cannot evaluate the working tree's NixOS release")
+        live = release_number(out)
+    except (OSError, ValueError) as exc:
+        print(f"qb-bump: cannot verify the NixOS release ({exc}). "
+              "Check the flake and prepare a fresh proposal.", file=sys.stderr)
+        return False
+    if min(built, live) >= active:
+        return True
+
+    def label(pair: tuple[int, int]) -> str:
+        return f"{pair[0]:02}.{pair[1]:02}"
+
+    print(f"qb-bump: NixOS downgrade risk. Active {label(active)}, "
+          f"built {label(built)}, working tree {label(live)}.", file=sys.stderr)
+    if not allow_downgrade:
+        print("Refusing before writing flake.lock. Check the fleet checkout. "
+              "Only for an intentional downgrade, pass --allow-downgrade.", file=sys.stderr)
+    return allow_downgrade
+
+
 def apply(proposal: Proposal | None, dry_run: bool, cfg: dict[str, str] | None = None,
-          wrapper: bool = True) -> int:
+          wrapper: bool = True, *, allow_downgrade: bool = False) -> int:
     """Install the prepared lock into the consumer and hand the terminal to `sudo`.
 
     Every refusal here is about applying something OTHER than what was built. The
@@ -1598,7 +1639,7 @@ def apply(proposal: Proposal | None, dry_run: bool, cfg: dict[str, str] | None =
         # qb-bump wrote the cache between the build and this call, or a write was
         # interrupted. Installing it would switch onto a lock nothing here built,
         # which is the one thing this file exists to prevent.
-        print(f"qb-bump: the cached lock is not the one this proposal was built from "
+        print("qb-bump: the cached lock is not the one this proposal was built from "
               "(another run wrote it, or a write was interrupted). Re-run `qb-bump`.",
               file=sys.stderr)
         return 3
@@ -1617,6 +1658,8 @@ def apply(proposal: Proposal | None, dry_run: bool, cfg: dict[str, str] | None =
         print(f"qb-bump: {lock} has changed since this bump was prepared — the build that "
               "was proven is not a build of this tree any more. Re-run `qb-bump`.",
               file=sys.stderr)
+        return 3
+    if not release_guard(proposal, allow_downgrade):
         return 3
     cmd, how, _typed = switch_command(proposal, cfg, wrapper)
     if dry_run:
@@ -1921,6 +1964,8 @@ def main(argv: list[str] | None = None) -> int:
                              "(default: matched by hostName)")
     parser.add_argument("--apply", action="store_true",
                         help="the whole job, run by a person: pull, bump, build and switch")
+    parser.add_argument("--allow-downgrade", action="store_true",
+                        help="with --apply, explicitly accept an older NixOS release")
     parser.add_argument("--cached", action="store_true",
                         help="with --apply, switch onto the proposal already in the cache "
                              "and prepare nothing (for a host that has lost its network)")
@@ -1938,6 +1983,8 @@ def main(argv: list[str] | None = None) -> int:
                         help="do not post the escalation to the board")
     args = parser.parse_args(argv)
 
+    if args.allow_downgrade and not args.apply:
+        parser.error("--allow-downgrade requires --apply")
     if args.dry_run and not args.apply:
         print("qb-bump: --dry-run is about --apply; preparing a bump changes nothing on "
               "this machine anyway, which is the point of it", file=sys.stderr)
@@ -1956,14 +2003,16 @@ def main(argv: list[str] | None = None) -> int:
     NARRATE = not args.as_json
 
     if args.cached:
-        return apply(load(), args.dry_run, cfg=cfg, wrapper=not args.no_wrapper)
+        return apply(load(), args.dry_run, cfg=cfg, wrapper=not args.no_wrapper,
+                     allow_downgrade=args.allow_downgrade)
 
     out, code, proposal, text = prepared_bump(args, cfg, script)
     if not args.apply or code != 2:
         return report(args, out, code, text=text)
     print(text)
     print("")
-    return apply(proposal, args.dry_run, cfg=cfg, wrapper=not args.no_wrapper)
+    return apply(proposal, args.dry_run, cfg=cfg, wrapper=not args.no_wrapper,
+                 allow_downgrade=args.allow_downgrade)
 
 
 def report(args, out: dict, code: int, text: str | None = None) -> int:
