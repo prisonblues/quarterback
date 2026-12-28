@@ -26,6 +26,14 @@
 
 set -uo pipefail   # NOT -e: never abort a session on a curl/jq hiccup
 
+FORMAT=""
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --format)   FORMAT="${2:-}"; shift 2 ;;
+    --format=*) FORMAT="${1#--format=}"; shift ;;
+    *)          break ;;
+  esac
+done
 EVENT="${1:-}"
 
 # Site config decides the board and the token source (see qb-env). This hook is
@@ -129,6 +137,48 @@ fi
 command -v jq >/dev/null 2>&1 || exit 0
 IN=$(cat 2>/dev/null || true)
 
+# Hook payload dialect: Claude Code (default) vs Antigravity (`agy` hooks.json).
+# `--format agy` sets it explicitly from `hooks.json`; auto-detection catches
+# callers that pass an Antigravity payload directly (`PreInvocation`, or
+# camelCase `conversationId` without Claude's `session_id`).
+if [ -z "$FORMAT" ]; then
+  if [ "$EVENT" = "PreInvocation" ] \
+     || printf '%s' "$IN" | jq -e 'type=="object" and has("conversationId") and (has("session_id")|not)' >/dev/null 2>&1; then
+    FORMAT=agy
+  else
+    FORMAT=claude
+  fi
+fi
+
+_noop_exit() {
+  [ "$FORMAT" = agy ] && printf '{}\n'
+  exit 0
+}
+
+_pending_file() { printf '%s/qb-pending-%s' "${XDG_RUNTIME_DIR:-/tmp}" "$1"; }
+
+_stash_pending() {   # _stash_pending <sid> <text>: queue a PostToolUse note for agy PreInvocation
+  local f
+  [ -n "${1:-}" ] && [ -n "${2:-}" ] || return 0
+  f=$(_pending_file "$1")
+  if [ -s "$f" ]; then
+    printf '\n\n%s' "$2" >> "$f" 2>/dev/null
+  else
+    printf '%s' "$2" > "$f" 2>/dev/null
+  fi
+}
+
+_pop_pending() {   # _pop_pending <sid>: atomically drain queued mid-turn notes
+  local f tmp
+  [ -n "${1:-}" ] || return 0
+  f=$(_pending_file "$1")
+  [ -s "$f" ] || return 0
+  tmp="${f}.$$"
+  mv "$f" "$tmp" 2>/dev/null || return 0
+  cat "$tmp" 2>/dev/null
+  rm -f "$tmp" 2>/dev/null
+}
+
 # ---- the one note that never needed a board ---------------------------------
 # WHICH WAY THIS REPO IS WORKED (#178), and whether the tree you are standing in
 # agrees. Defined up here, above the board checks, because it is a LOCAL fact:
@@ -180,10 +230,32 @@ _mode_note() {   # _mode_note <cwd>: the mode line, plus the remedy if it is con
     end' 2>/dev/null
 }
 
-_inject() {   # _inject <text>: hand Claude Code some session-start context, or nothing
+_inject() {   # _inject <text>: hand the agent some session-start context, or nothing
+  if [ "$FORMAT" = agy ]; then
+    if [ -n "${1:-}" ]; then
+      jq -nc --arg c "$1" '{injectSteps:[{systemMessage:{systemMessage:$c}}]}'
+    else
+      printf '{}\n'
+    fi
+    return 0
+  fi
   [ -n "${1:-}" ] || return 0
   jq -nc --arg c "$1" \
     '{hookSpecificOutput:{hookEventName:"SessionStart", additionalContext:$c}}'
+}
+
+_inject_prompt() {   # _inject_prompt <text>: hand the agent prompt-boundary context, or nothing
+  if [ "$FORMAT" = agy ]; then
+    if [ -n "${1:-}" ]; then
+      jq -nc --arg c "$1" '{injectSteps:[{systemMessage:{systemMessage:$c}}]}'
+    else
+      printf '{}\n'
+    fi
+    return 0
+  fi
+  [ -n "${1:-}" ] || return 0
+  jq -nc --arg c "$1" \
+    '{hookSpecificOutput:{hookEventName:"UserPromptSubmit", additionalContext:$c}}'
 }
 
 # Every "this host has no board" exit routes through here rather than exiting
@@ -193,6 +265,8 @@ _inject() {   # _inject <text>: hand Claude Code some session-start context, or 
 _boardless_exit() {
   if [ "$EVENT" = "SessionStart" ]; then
     _inject "$(_mode_note "$(printf '%s' "$IN" | jq -r '.cwd // empty' 2>/dev/null)")"
+  elif [ "$FORMAT" = agy ]; then
+    printf '{}\n'
   fi
   exit 0
 }
@@ -208,8 +282,27 @@ if [[ ${T3CODE_THREAD_ID:-} =~ [^[:space:]] ]]; then
     frame=$(jq -anc --arg e "$QUARTERBACK_T3_ENVIRONMENT" --arg t "$t3_thread" '$e, $t') || _boardless_exit
     digest=$(printf '[%s, %s]' "${frame%%$'\n'*}" "${frame#*$'\n'}" | sha256sum) || _boardless_exit
     t3_session="t3-${digest:0:32}"
-    [ "$EVENT" != SessionEnd ] || exit 0
+    [ "$EVENT" != SessionEnd ] || _noop_exit
   fi
+fi
+
+# Antigravity `PreInvocation` fires before EVERY model call in a turn, not just
+# once per user message. Mid-turn calls (`invocationNum > 0`) stay on the hot
+# path: pop any note `PostToolUse` stashed for this conversation (Antigravity's
+# PostToolUse cannot inject context without overwriting the tool result) and
+# return immediately with zero network or git calls. Turn-start (`invocationNum
+# == 0`) maps onto `UserPromptSubmit` so one implementation serves both runtimes.
+AGY_PENDING_NOTE=""
+if [ "$EVENT" = "PreInvocation" ]; then
+  { read -r _inv_num; read -r _inv_sid; } < <(
+    printf '%s' "$IN" | jq -r '(.invocationNum // 0), (.conversationId // .session_id // "")' 2>/dev/null)
+  [ -z "$t3_session" ] || _inv_sid=$t3_session
+  AGY_PENDING_NOTE="$(_pop_pending "${_inv_sid:-}")"
+  if [ "${_inv_num:-0}" != "0" ]; then
+    _inject_prompt "$AGY_PENDING_NOTE"
+    exit 0
+  fi
+  EVENT="UserPromptSubmit"
 fi
 
 [ -n "${QUARTERBACK_BASE_URL:-}" ] || _boardless_exit   # unconfigured → never a guess
@@ -230,11 +323,18 @@ command -v curl >/dev/null 2>&1 || _boardless_exit
 # `_shared_tree_guard`, which still runs the tokeniser on whatever gets past
 # this. What it buys is that `ls`, `pytest` and `cargo build` leave through this
 # line instead of paying for a board client they will never use.
-if [ "$EVENT" = "PreToolUse" ] \
-   && [ "$(printf '%s' "$IN" | jq -r '.tool_name // empty' 2>/dev/null)" = "Bash" ] \
-   && ! printf '%s' "$IN" | jq -r '.tool_input.command // empty' 2>/dev/null \
-        | grep -Eq '(^|[^[:alnum:]_-])git([[:space:]]|$)'; then
-  exit 0
+if [ "$EVENT" = "PreToolUse" ]; then
+  if [ "$FORMAT" = agy ]; then
+    if [ "$(printf '%s' "$IN" | jq -r '.toolCall.name // empty' 2>/dev/null)" = "run_command" ] \
+       && ! printf '%s' "$IN" | jq -r '.toolCall.args.CommandLine // empty' 2>/dev/null \
+            | grep -Eq '(^|[^[:alnum:]_-])git([[:space:]]|$)'; then
+      _noop_exit
+    fi
+  elif [ "$(printf '%s' "$IN" | jq -r '.tool_name // empty' 2>/dev/null)" = "Bash" ] \
+       && ! printf '%s' "$IN" | jq -r '.tool_input.command // empty' 2>/dev/null \
+            | grep -Eq '(^|[^[:alnum:]_-])git([[:space:]]|$)'; then
+    exit 0
+  fi
 fi
 
 # Below the escape, and #185 put it there deliberately — see above. Routed
@@ -409,16 +509,30 @@ _state() {   # _state <working|waiting|input>
 # (Verified on Claude Code 2.1.232: agent_id/agent_type absent on the main thread.)
 pt_kind=""; pt_sub=""; turn_id=""
 if [ "$EVENT" = "PostToolUse" ]; then
-  { read -r pt_kind; read -r pt_sub; read -r sid; read -r turn_id; } < <(
-    printf '%s' "$IN" | jq -r '
-      (if .tool_name == "Task" then "task"
-       elif (.tool_name == "Bash" and ((.tool_input.command // "") | test("\\bgit\\b.*\\bpush\\b"))) then "push"
-       elif (.tool_name == "Bash" and ((.tool_input.command // "") | test("\\bgh\\b.*\\bpr\\b.*\\bmerge\\b"))) then "merge"
-       else "other" end),
-      (.agent_id // ""),
-      (.session_id // ""),
-      (.prompt_id // "")' 2>/dev/null)
-  [ -n "$sid" ] || exit 0
+  if [ "$FORMAT" = agy ]; then
+    { read -r pt_kind; read -r sid; } < <(
+      printf '%s' "$IN" | jq -r '
+        (if .toolCall.name == "invoke_subagent" then "task"
+         elif (.toolCall.name == "run_command" and ((.toolCall.args.CommandLine // "") | test("\\bgit\\b.*\\bpush\\b"))) then "push"
+         elif (.toolCall.name == "run_command" and ((.toolCall.args.CommandLine // "") | test("\\bgh\\b.*\\bpr\\b.*\\bmerge\\b"))) then "merge"
+         else "other" end),
+        (.conversationId // .session_id // "")' 2>/dev/null)
+    if [ -n "${ANTIGRAVITY_ROOT_CONVERSATION_ID:-}" ] \
+       && [ -n "$sid" ] && [ "$sid" != "$ANTIGRAVITY_ROOT_CONVERSATION_ID" ]; then
+      pt_sub="$sid"
+    fi
+  else
+    { read -r pt_kind; read -r pt_sub; read -r sid; read -r turn_id; } < <(
+      printf '%s' "$IN" | jq -r '
+        (if .tool_name == "Task" then "task"
+         elif (.tool_name == "Bash" and ((.tool_input.command // "") | test("\\bgit\\b.*\\bpush\\b"))) then "push"
+         elif (.tool_name == "Bash" and ((.tool_input.command // "") | test("\\bgh\\b.*\\bpr\\b.*\\bmerge\\b"))) then "merge"
+         else "other" end),
+        (.agent_id // ""),
+        (.session_id // ""),
+        (.prompt_id // "")' 2>/dev/null)
+  fi
+  [ -n "$sid" ] || _noop_exit
   [ -z "$t3_session" ] || sid=$t3_session
   # Heartbeat. Above the early exit, because the exit is the common case and a
   # beacon that only ticked on the rare ones would call a busy session stalled.
@@ -430,13 +544,19 @@ if [ "$EVENT" = "PostToolUse" ]; then
   # still gets its mail. The throttle is a stat and a date compare, never a curl.
   [ -z "$pt_sub" ] && _throttle "askpoll-$sid" 45 && ASK_POLL_DUE=1
   # Nothing to do and nothing to say: leave before the git subprocesses below.
-  [ "$pt_kind" = "other" ] && [ -z "${ASK_POLL_DUE:-}" ] && exit 0
+  [ "$pt_kind" = "other" ] && [ -z "${ASK_POLL_DUE:-}" ] && _noop_exit
 fi
 
-sid=$(printf '%s' "$IN" | jq -r '.session_id // empty' 2>/dev/null)
-cwd=$(printf '%s' "$IN" | jq -r '.cwd // empty' 2>/dev/null)
-tp=$(printf '%s'  "$IN" | jq -r '.transcript_path // empty' 2>/dev/null)
-[ -n "$sid" ] || exit 0
+if [ "$FORMAT" = agy ]; then
+  sid=$(printf '%s' "$IN" | jq -r '.conversationId // .session_id // empty' 2>/dev/null)
+  cwd=$(printf '%s' "$IN" | jq -r '.cwd // empty' 2>/dev/null)
+  tp=$(printf '%s'  "$IN" | jq -r '.transcriptPath // .transcript_path // empty' 2>/dev/null)
+else
+  sid=$(printf '%s' "$IN" | jq -r '.session_id // empty' 2>/dev/null)
+  cwd=$(printf '%s' "$IN" | jq -r '.cwd // empty' 2>/dev/null)
+  tp=$(printf '%s'  "$IN" | jq -r '.transcript_path // empty' 2>/dev/null)
+fi
+[ -n "$sid" ] || _noop_exit
 
 [ -z "$t3_session" ] || sid=$t3_session
 [ -z "$t3_thread" ] || tp=""
@@ -612,29 +732,39 @@ title=""; recap=""; model=""
 case "${t3_thread:+t3}:$EVENT" in
 t3:*) title="T3 Code" ;;
 :SessionStart|:Stop|:SessionEnd)
-  if [ -n "$tp" ] && [ -r "$tp" ]; then
-    title=$(jq -rR 'fromjson? | select(.type=="ai-title") | .aiTitle' "$tp" 2>/dev/null | tail -1)
-    recap=$(jq -rR 'fromjson? | select(.isCompactSummary==true)
-                    | (.message.content // .content // "")
-                    | if type=="array" then (map(.text? // "")|join(" ")) else . end' \
-              "$tp" 2>/dev/null | tail -1 | tr '\n' ' ' | cut -c1-500)
-  fi
-  if [ -z "$recap" ] && [ -r "$HOME/.claude/history.jsonl" ]; then
-    recap=$(jq -rc --arg s "$sid" 'select(.sessionId==$s) | .display' \
-              "$HOME/.claude/history.jsonl" 2>/dev/null | tail -1 | tr '\n' ' ' | cut -c1-300)
-  fi
-  # Subject beacon. The title is already computed here for the lease, and it is
-  # the only human sentence anything local holds about what this session is FOR
-  # ("Pull latest changes and rebuild"). Claude Code does not put it in the
-  # status-line payload — `session_name` is absent from a real capture — so a bar
-  # that wanted it would have to scan the transcript on every render for a string
-  # that changes about twice a session. Written here instead, read there for a
-  # stat. Empty titles do not overwrite a good one: an untitled turn is not news.
-  [ -n "$title" ] && printf '%s\n' "$title" \
-    > "${XDG_RUNTIME_DIR:-/tmp}/qb-title-$sid" 2>/dev/null
-  if [ -n "$tp" ] && [ -r "$tp" ]; then
-    model=$(jq -rR 'fromjson? | select((.type // .role)=="assistant") | (.message.model // .model // empty)' \
-              "$tp" 2>/dev/null | tail -1)
+  if [ "$FORMAT" = agy ]; then
+    model=$(printf '%s' "$IN" | jq -r '.modelName // empty' 2>/dev/null)
+    if [ "$EVENT" = "Stop" ]; then
+      _last=$(printf '%s' "$IN" | jq -r '.lastUserInput // empty' 2>/dev/null)
+      if [ -n "$_last" ] && _declares_work "$_last"; then
+        recap=$(printf '%s' "$_last" | tr '\n' ' ' | cut -c1-300)
+      fi
+    fi
+  else
+    if [ -n "$tp" ] && [ -r "$tp" ]; then
+      title=$(jq -rR 'fromjson? | select(.type=="ai-title") | .aiTitle' "$tp" 2>/dev/null | tail -1)
+      recap=$(jq -rR 'fromjson? | select(.isCompactSummary==true)
+                      | (.message.content // .content // "")
+                      | if type=="array" then (map(.text? // "")|join(" ")) else . end' \
+                "$tp" 2>/dev/null | tail -1 | tr '\n' ' ' | cut -c1-500)
+    fi
+    if [ -z "$recap" ] && [ -r "$HOME/.claude/history.jsonl" ]; then
+      recap=$(jq -rc --arg s "$sid" 'select(.sessionId==$s) | .display' \
+                "$HOME/.claude/history.jsonl" 2>/dev/null | tail -1 | tr '\n' ' ' | cut -c1-300)
+    fi
+    # Subject beacon. The title is already computed here for the lease, and it is
+    # the only human sentence anything local holds about what this session is FOR
+    # ("Pull latest changes and rebuild"). Claude Code does not put it in the
+    # status-line payload — `session_name` is absent from a real capture — so a bar
+    # that wanted it would have to scan the transcript on every render for a string
+    # that changes about twice a session. Written here instead, read there for a
+    # stat. Empty titles do not overwrite a good one: an untitled turn is not news.
+    [ -n "$title" ] && printf '%s\n' "$title" \
+      > "${XDG_RUNTIME_DIR:-/tmp}/qb-title-$sid" 2>/dev/null
+    if [ -n "$tp" ] && [ -r "$tp" ]; then
+      model=$(jq -rR 'fromjson? | select((.type // .role)=="assistant") | (.message.model // .model // empty)' \
+                "$tp" 2>/dev/null | tail -1)
+    fi
   fi
 ;; esac
 
@@ -857,7 +987,9 @@ _remember_pane() {   # record THIS conversation as the one in this pane
     if [ -n "$seatfile" ]; then
       mkdir -p "$(dirname -- "$seatfile")" 2>/dev/null || return 0
       tmp="$seatfile.$$"
-      if [ -n "${CODEX_THREAD_ID:-${CODEX_SESSION_ID:-}}" ] \
+      if [ "$FORMAT" = agy ]; then
+        agent=agy
+      elif [ -n "${CODEX_THREAD_ID:-${CODEX_SESSION_ID:-}}" ] \
          && [ -z "${CLAUDE_CODE_ENTRYPOINT:-}" ]; then
         agent=codex
       else
@@ -1250,10 +1382,14 @@ _QB_DESTRUCTIVE="(^|[;&|]|[[:space:]])${_GITX}("\
 _QB_MAYBE='(^|[^[:alnum:]_-])git([[:space:]]|$)'
 
 _deny() {   # _deny <reason>: refuse this tool call, with a reason the agent can act on
-  jq -nc --arg r "$1" \
-    '{hookSpecificOutput:{hookEventName:"PreToolUse",
-                          permissionDecision:"deny",
-                          permissionDecisionReason:$r}}'
+  if [ "$FORMAT" = agy ]; then
+    jq -nc --arg r "$1" '{decision:"deny", reason:$r}'
+  else
+    jq -nc --arg r "$1" \
+      '{hookSpecificOutput:{hookEventName:"PreToolUse",
+                            permissionDecision:"deny",
+                            permissionDecisionReason:$r}}'
+  fi
   exit 0
 }
 
@@ -1475,7 +1611,11 @@ If you have already settled it with them, put QB_ALLOW_SHARED_TREE=1 in front of
 _shared_tree_guard() {
   local cmd verdict harms one harm target root hatch
 
-  cmd=$(printf '%s' "$IN" | jq -r '.tool_input.command // empty' 2>/dev/null)
+  if [ "$FORMAT" = agy ]; then
+    cmd=$(printf '%s' "$IN" | jq -r '.toolCall.args.CommandLine // .tool_input.command // empty' 2>/dev/null)
+  else
+    cmd=$(printf '%s' "$IN" | jq -r '.tool_input.command // empty' 2>/dev/null)
+  fi
   [ -n "$cmd" ] || return 0
 
   # Fast path, and the only one almost every call takes.
@@ -1703,8 +1843,12 @@ case "$EVENT" in
     _state working
     # Per-turn coordination reflexes (v2.7), each independently throttled and
     # short-timeout so a turn never stalls; combined into one context injection.
-    SEP=$'\n\n'; notes=""
-    prompt=$(printf '%s' "$IN" | jq -r '.prompt // empty' 2>/dev/null)
+    SEP=$'\n\n'; notes="$AGY_PENDING_NOTE"
+    if [ "$FORMAT" = agy ]; then
+      prompt=$(printf '%s' "$IN" | jq -r '.lastUserInput // .prompt // empty' 2>/dev/null)
+    else
+      prompt=$(printf '%s' "$IN" | jq -r '.prompt // empty' 2>/dev/null)
+    fi
 
     # (0) CLAIM THE WORK BEFORE DOING IT.
     #
@@ -1796,10 +1940,7 @@ case "$EVENT" in
       [ -n "$s" ] && _unseen "sync-$sid" "$s" && notes="${notes:+$notes$SEP}$s"
     fi
 
-    if [ -n "$notes" ]; then
-      jq -nc --arg c "$notes" \
-        '{hookSpecificOutput:{hookEventName:"UserPromptSubmit", additionalContext:$c}}'
-    fi
+    _inject_prompt "$notes"
     ;;
   Stop)
     # The turn ended, so the pane is waiting on a human. This is the state the
@@ -1811,6 +1952,7 @@ case "$EVENT" in
     # freshness: snapshot the transcript (keeps the lease) so a peer can resume
     # mid-session — throttled to bound uploads on long sessions.
     if _throttle "snap-$sid" 120; then sha=$(_put_blob); [ -n "$sha" ] && _record snapshot "$sha"; fi
+    [ "$FORMAT" = agy ] && printf '{}\n'
     ;;
   SessionEnd)
     # WHY, from Claude Code's own payload, because the endings are not one event.
@@ -1875,31 +2017,46 @@ case "$EVENT" in
     # guard (#185) and is the ONE place this hook can still change what happens,
     # because after the command runs the bytes are already gone. One jq for the
     # name, since both branches need it.
-    _tool=$(printf '%s' "$IN" | jq -r '.tool_name // empty' 2>/dev/null)
+    if [ "$FORMAT" = agy ]; then
+      case "$(printf '%s' "$IN" | jq -r '.toolCall.name // empty' 2>/dev/null)" in
+        run_command)     _tool=Bash ;;
+        invoke_subagent) _tool=Task ;;
+        *)               _tool="" ;;
+      esac
+    else
+      _tool=$(printf '%s' "$IN" | jq -r '.tool_name // empty' 2>/dev/null)
+    fi
     if [ "$_tool" = "Bash" ]; then
       # Writes a deny to stdout and exits if it decides to; returns otherwise.
       # Nothing else happens on a Bash PreToolUse — the beacon above is the
       # whole of the bookkeeping for it.
       _shared_tree_guard
-      exit 0
+      _noop_exit
     fi
     # Sub-agent visibility (v2.6): register a Task/Agent spawn as current-state
     # (never a post). Scoped by the settings.json matcher; the tool_name guard is
     # belt-and-braces. agent_id is a stable hash of the invocation so the
     # matching PostToolUse ends exactly this one. Backgrounded so board latency
     # never delays spawning the sub-agent.
-    [ "$_tool" = "Task" ] || exit 0
-    # agent_id must be byte-identical between Pre and Post for the same Task call,
-    # so canonicalize: recursively sort object keys before serializing (jq's
-    # tostring/tojson do NOT honor --sort-keys, and payload key order is not a
-    # protocol guarantee). Otherwise Post can't end the subagent it opened.
-    aid=$(printf '%s' "$IN" | jq -j '.session_id, (.tool_input | walk(if type=="object" then to_entries|sort_by(.key)|from_entries else . end) | tojson)' 2>/dev/null | sha256sum | cut -c1-16)
-    label=$(printf '%s' "$IN" | jq -r '.tool_input | ((.subagent_type // "agent") + ": " + (.description // ""))' 2>/dev/null | cut -c1-80)
+    [ "$_tool" = "Task" ] || _noop_exit
+    if [ "$FORMAT" = agy ]; then
+      aid=$(printf '%s' "$IN" | jq -r '.toolCall.id // empty' 2>/dev/null | cut -c1-32)
+      [ -n "$aid" ] || aid=$(printf '%s' "$IN" | jq -j '.conversationId, (.toolCall.args | walk(if type=="object" then to_entries|sort_by(.key)|from_entries else . end) | tojson)' 2>/dev/null | sha256sum | cut -c1-16)
+      label=$(printf '%s' "$IN" | jq -r '.toolCall.args | ((.TypeName // "subagent") + (if (.Role // "") != "" then ": " + .Role else "" end))' 2>/dev/null | cut -c1-80)
+    else
+      # agent_id must be byte-identical between Pre and Post for the same Task call,
+      # so canonicalize: recursively sort object keys before serializing (jq's
+      # tostring/tojson do NOT honor --sort-keys, and payload key order is not a
+      # protocol guarantee). Otherwise Post can't end the subagent it opened.
+      aid=$(printf '%s' "$IN" | jq -j '.session_id, (.tool_input | walk(if type=="object" then to_entries|sort_by(.key)|from_entries else . end) | tojson)' 2>/dev/null | sha256sum | cut -c1-16)
+      label=$(printf '%s' "$IN" | jq -r '.tool_input | ((.subagent_type // "agent") + ": " + (.description // ""))' 2>/dev/null | cut -c1-80)
+    fi
     [ -z "$t3_thread" ] || label="T3 subagent"
     curl -sS --max-time 5 "${_auth[@]}" "${_json[@]}" -X POST "$BASE/subagent" \
       -d "$(jq -nc --arg s "$sid" --arg a "$aid" --arg l "$label" --arg c "$cwd" --arg d "$AGENT" \
             '{parent_session:$s, agent_id:$a, label:$l, cwd:$c, device:$d, ttl:1800}')" \
       >/dev/null 2>&1 &
+    [ "$FORMAT" = agy ] && printf '{}\n'
     ;;
   PostToolUse)
     # ONE additionalContext, ACCUMULATED, not one per thing that has something to
@@ -1937,15 +2094,28 @@ case "$EVENT" in
         _publish_push >/dev/null 2>&1 &
         ;;
       task)
-        # Same canonical hash as PreToolUse (see there) so we end the exact agent_id we opened.
-        aid=$(printf '%s' "$IN" | jq -j '.session_id, (.tool_input | walk(if type=="object" then to_entries|sort_by(.key)|from_entries else . end) | tojson)' 2>/dev/null | sha256sum | cut -c1-16)
+        if [ "$FORMAT" = agy ]; then
+          aid=$(printf '%s' "$IN" | jq -r '.toolCall.id // empty' 2>/dev/null | cut -c1-32)
+          [ -n "$aid" ] || aid=$(printf '%s' "$IN" | jq -j '.conversationId, (.toolCall.args | walk(if type=="object" then to_entries|sort_by(.key)|from_entries else . end) | tojson)' 2>/dev/null | sha256sum | cut -c1-16)
+        else
+          # Same canonical hash as PreToolUse (see there) so we end the exact agent_id we opened.
+          aid=$(printf '%s' "$IN" | jq -j '.session_id, (.tool_input | walk(if type=="object" then to_entries|sort_by(.key)|from_entries else . end) | tojson)' 2>/dev/null | sha256sum | cut -c1-16)
+        fi
         curl -sS --max-time 5 "${_auth[@]}" "${_json[@]}" -X POST "$BASE/subagent/end" \
           -d "$(jq -nc --arg s "$sid" --arg a "$aid" '{parent_session:$s, agent_id:$a}')" \
           >/dev/null 2>&1 &
         ;;
     esac
-    [ -n "$note" ] && jq -nc --arg c "$note" \
-      '{hookSpecificOutput:{hookEventName:"PostToolUse", additionalContext:$c}}'
+    if [ "$FORMAT" = agy ]; then
+      # Antigravity's PostToolUse result only accepts `overwriteResult` (which
+      # replaces the tool output). Stash mid-turn notes so the next PreInvocation
+      # delivers them via `injectSteps` right before the model runs.
+      [ -n "$note" ] && _stash_pending "$sid" "$note"
+      printf '{}\n'
+    elif [ -n "$note" ]; then
+      jq -nc --arg c "$note" \
+        '{hookSpecificOutput:{hookEventName:"PostToolUse", additionalContext:$c}}'
+    fi
     ;;
 esac
 exit 0

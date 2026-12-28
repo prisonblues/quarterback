@@ -151,7 +151,8 @@ def run(box: dict, *args: str, session: str | None = SESSION, spawn: bool = Fals
     """
     env = {**os.environ, "PATH": f"{box['tools']}{os.pathsep}{os.environ['PATH']}"}
     env.pop("TMUX", None)
-    env.pop("CLAUDE_CODE_SESSION_ID", None)
+    for k in ("CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "T3CODE_THREAD_ID"):
+        env.pop(k, None)
     if box["tmux"]:
         env["TMUX"] = "/tmp/fake,1,0"
     positional = [] if args or session is None else [session]

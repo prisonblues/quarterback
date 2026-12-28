@@ -45,6 +45,12 @@ import sys
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qbdata import board_client, repo_slug  # noqa: E402
+try:
+    from qbdata import default_session as _default_session  # noqa: E402
+except ImportError:
+    def _default_session() -> str | None:
+        return (os.environ.get("CLAUDE_CODE_SESSION_ID")
+                or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or None)
 
 HELD, FREE, UNKNOWN = 0, 1, 2
 
@@ -55,8 +61,8 @@ def main() -> int:
         formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("--repo-path", default=".",
                     help="the checkout whose origin remote names the repo")
-    ap.add_argument("--session", default=os.environ.get("CLAUDE_CODE_SESSION_ID") or None,
-                    help="narrow to one session's claims (default: $CLAUDE_CODE_SESSION_ID)")
+    ap.add_argument("--session", default=_default_session(),
+                    help="narrow to one session's claims (default: $CLAUDE_CODE_SESSION_ID / $ANTIGRAVITY_CONVERSATION_ID)")
     ap.add_argument("--json", action="store_true", help="print the board's answer")
     ap.add_argument("--quiet", "-q", action="store_true",
                     help="exit code only — nothing on stdout or stderr, and it wins "

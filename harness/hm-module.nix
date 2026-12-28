@@ -36,6 +36,8 @@ let
     QUARTERBACK_TOKEN_REFRESH_CMD='${board.tokenRefreshCommand}'
   '' + lib.optionalString (board.agent != null) ''
     QUARTERBACK_AGENT='${board.agent}'
+  '' + lib.optionalString (board.t3Environment != null) ''
+    QUARTERBACK_T3_ENVIRONMENT='${board.t3Environment}'
   '' + lib.optionalString (board.repo != null) ''
     QUARTERBACK_REPO="${board.repo}"
   '' + lib.optionalString (consumer.flake != null) ''
@@ -291,6 +293,18 @@ in
         '';
       };
 
+      t3Environment = lib.mkOption {
+        type = lib.types.nullOr lib.types.str;
+        default = null;
+        example = "zeus";
+        description = ''
+          Stable environment name emitted as `QUARTERBACK_T3_ENVIRONMENT` so T3 Code's
+          dedicated per-thread provider processes (Claude Code and Antigravity `agy acp`)
+          share one `t3-<hash>` board identity across hooks, MCP tools, and CLI helpers.
+          Inert whenever `T3CODE_THREAD_ID` is unset.
+        '';
+      };
+
       repo = lib.mkOption {
         type = lib.types.nullOr lib.types.str;
         default = null;
@@ -382,6 +396,49 @@ in
       };
     };
 
+    # ---- Antigravity (`agy`) direct + T3 Code wiring -------------------------
+    agy = {
+      enable = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Wire the board into Antigravity (`agy`) at activation: lifecycle hooks in
+          `~/.gemini/config/hooks.json` (and linked into any T3 Code Antigravity provider
+          config directories under `~/.t3/userdata/providers/antigravity/*/config/`),
+          the stdio MCP server in `~/.gemini/config/mcp_config.json`, and the workflow
+          skill in `~/.gemini/config/skills/quarterback/SKILL.md`.
+        '';
+      };
+
+      activationAfter = lib.mkOption {
+        type = lib.types.listOf lib.types.str;
+        default = [ ];
+        example = [ "agyBaseSettings" ];
+        description = ''
+          Extra home-manager activation entries `quarterbackAgyWiring` must run AFTER.
+        '';
+      };
+
+      workflowDoc = lib.mkOption {
+        type = lib.types.bool;
+        default = true;
+        description = ''
+          Install `~/.gemini/config/skills/quarterback/SKILL.md` so both direct `agy`
+          and T3 Code's Antigravity provider discover the quarterback coordination guide.
+        '';
+      };
+
+      registerMcp = lib.mkOption {
+        type = lib.types.enum [ "auto" "always" "never" ];
+        default = "auto";
+        description = ''
+          Register `qb-mcp` in `~/.gemini/config/mcp_config.json` (which T3 Code also
+          symlinks into its Antigravity provider directory). Same `auto|always|never`
+          semantics as `claude.registerMcp`.
+        '';
+      };
+    };
+
     # ---- which flake CONSUMES this harness, so a bump can be prepared --------
     #
     # quarterback ships the harness; something else pins it. That something else is
@@ -463,6 +520,7 @@ in
         (noSingleQuote "board.tokenRefreshCommand" board.tokenRefreshCommand)
         (noSingleQuote "board.url" board.url)
         (noSingleQuote "board.agent" board.agent)
+        (noSingleQuote "board.t3Environment" board.t3Environment)
         (noSingleQuote "consumer.attr" consumer.attr)
         (noSingleQuote "consumer.rebuild" consumer.rebuild)
         {
@@ -556,6 +614,9 @@ in
         ++ lib.optional (cfg.claude.enable && cfg.claude.workflowDoc) {
           ".claude/quarterback-workflow.md".source = "${share}/claude/quarterback-workflow.md";
         }
+        ++ lib.optional (cfg.agy.enable && cfg.agy.workflowDoc) {
+          ".gemini/config/skills/quarterback/SKILL.md".source = "${share}/agy/quarterback-workflow.md";
+        }
       );
     }
 
@@ -591,6 +652,15 @@ in
           # where it cannot even start.
           $DRY_RUN_CMD ${pkgs.bash}/bin/bash ${cfg.package}/bin/qb-claude-setup \
             --mcp ${cfg.claude.registerMcp} || true
+        '';
+    })
+
+    (lib.mkIf cfg.agy.enable {
+      home.activation.quarterbackAgyWiring =
+        lib.hm.dag.entryAfter ([ "writeBoundary" ] ++ cfg.agy.activationAfter) ''
+          export PATH="${lib.makeBinPath [ pkgs.jq pkgs.gnugrep pkgs.coreutils pkgs.diffutils ]}:$PATH"
+          $DRY_RUN_CMD ${pkgs.bash}/bin/bash ${cfg.package}/bin/qb-agy-setup \
+            --mcp ${cfg.agy.registerMcp} || true
         '';
     })
   ]);

@@ -127,7 +127,8 @@ def lapsed_redirect(previously, repo_path="."):
     return ["  previously: " + previously['redirect']] if previously else []
 """)
     env = {**os.environ}
-    env.pop("CLAUDE_CODE_SESSION_ID", None)
+    for k in ("CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "T3CODE_THREAD_ID"):
+        env.pop(k, None)
     # PATH is this suite's and not the developer's, and that is a correctness fix
     # rather than a tidy-up (#785). `qb-claim` looks an issue title up by running
     # `gh`, best-effort; on an inherited PATH that found the REAL `gh`, which then

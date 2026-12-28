@@ -236,6 +236,7 @@
           # harness/claude as a TREE: the fragment is read, and so is the workflow doc's
           # presence, and a wiring that grows a second data file should not need a line here.
           cp -r ${./harness/claude} harness/claude
+          cp -r ${./harness/agy} harness/agy
           # -D so a file whose parent this sandbox has never held brings the parent with
           # it, and 644 because the chmod below only reaches what `cp -r` made read-only.
           install -Dm644 ${./harness/hm-module.nix} harness/hm-module.nix
@@ -604,8 +605,17 @@
             };
             noBoard = with' { enable = true; };
             noWiring = with' { enable = true; claude.enable = false; };
+            noAgyWiring = with' { enable = true; agy.enable = false; };
             ordered = with' { enable = true; claude.activationAfter = [ "theirMerge" ]; };
+            orderedAgy = with' { enable = true; agy.activationAfter = [ "theirAgyMerge" ]; };
             noMcp = with' { enable = true; claude.registerMcp = "never"; };
+            noAgyMcp = with' { enable = true; agy.registerMcp = "never"; };
+            withT3Env = with' {
+              enable = true;
+              board.url = "https://board.example";
+              board.tokenCommand = "cat /run/secrets/tok";
+              board.t3Environment = "zeus";
+            };
             disabled = with' { enable = false; };
             badQuote = with' { enable = true; board.url = "x"; board.tokenCommand = "op read op://a/b's/c"; };
             # A URL that is entirely legal and, unquoted, ends the assignment at the `&`
@@ -630,6 +640,7 @@
             };
 
             act = c: c.home.activation.quarterbackClaudeWiring;
+            agyAct = c: c.home.activation.quarterbackAgyWiring;
           in
           pkgs.writeText "quarterback-hm-module-eval" (builtins.toJSON {
             # AC: enabling the module and naming a board gives a host the wiring.
@@ -731,6 +742,32 @@
             commandsStillLand = expect
               (has wired.home.file ".claude/loops" && has wired.home.file ".claude/commands/fix-issue.md")
               "the loops or the slash commands stopped being linked";
+            # Antigravity (`agy`) direct + T3 Code wiring.
+            agyActivationExists = expect (has wired.home.activation "quarterbackAgyWiring")
+              "enabling the module does not add the agy wiring activation entry";
+            agyActivationRunsTheScript = expect
+              (pkgs.lib.hasInfix "/bin/qb-agy-setup" (agyAct wired).data)
+              "the agy activation does not run qb-agy-setup out of the package";
+            agyActivationAfterIsExtensible = expect
+              ((agyAct orderedAgy).after == [ "writeBoundary" "theirAgyMerge" ])
+              "agy.activationAfter does not reach the DAG entry";
+            agyOptOutRemovesActivationAndSkill = expect
+              (!(has noAgyWiring.home.activation "quarterbackAgyWiring")
+                && !(has noAgyWiring.home.file ".gemini/config/skills/quarterback/SKILL.md"))
+              "agy.enable = false still installs the agy activation or skill";
+            agyMcpModeReachesScript = expect (pkgs.lib.hasInfix "--mcp never" (agyAct noAgyMcp).data)
+              "agy.registerMcp does not reach the qb-agy-setup invocation";
+            agySkillInstalled = expect
+              (has wired.home.file ".gemini/config/skills/quarterback/SKILL.md")
+              "enabling agy does not install the quarterback Antigravity skill";
+            t3EnvironmentRendered = expect
+              (pkgs.lib.hasInfix "QUARTERBACK_T3_ENVIRONMENT='zeus'"
+                withT3Env.xdg.configFile."quarterback/config".text)
+              "board.t3Environment is not emitted single-quoted into quarterback/config";
+            t3EnvironmentSingleQuoteRefused = expect
+              (builtins.any (a: !a.assertion)
+                (with' { enable = true; board.url = "x"; board.tokenCommand = "t"; board.t3Environment = "a'b"; }).assertions)
+              "board.t3Environment containing a single quote is accepted";
           });
 
         # The board client (#110) and the HTTP client it shares with the MCP

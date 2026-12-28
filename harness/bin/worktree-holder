@@ -236,7 +236,15 @@ ELSEWHERE=$(marker_elsewhere | jq -R . | jq -sc . 2>/dev/null) || ELSEWHERE='[]'
 RESP=$(curl -sf --max-time 5 -H "Authorization: Bearer $QUARTERBACK_TOKEN" "$BASE/active" 2>/dev/null) \
     || cannot_tell "board unreachable at $BASE"
 
-MINE="${CLAUDE_CODE_SESSION_ID:-}"
+MINE="${CLAUDE_CODE_SESSION_ID:-${ANTIGRAVITY_CONVERSATION_ID:-}}"
+if [[ -n "${T3CODE_THREAD_ID:-}" && -n "${QUARTERBACK_T3_ENVIRONMENT:-}" && "${QUARTERBACK_T3_DISABLED:-}" != "1" ]] \
+   && command -v jq >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; then
+    _frame=$(jq -anc --arg e "$QUARTERBACK_T3_ENVIRONMENT" --arg t "$T3CODE_THREAD_ID" '$e, $t' 2>/dev/null) || _frame=""
+    if [[ -n "$_frame" ]]; then
+        _digest=$(printf '[%s, %s]' "${_frame%%$'\n'*}" "${_frame#*$'\n'}" | sha256sum 2>/dev/null) || _digest=""
+        [[ -n "$_digest" ]] && MINE="t3-${_digest:0:32}"
+    fi
+fi
 
 HOLDERS=$(jq -c \
     --arg p "$WT_PATH" --arg pl "$WT_LOGICAL" --arg mine "$MINE" \

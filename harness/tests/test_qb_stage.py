@@ -125,7 +125,8 @@ def run(tmp_path):
             env["QUARTERBACK_BASE_URL"] = board_url
             env["QUARTERBACK_TOKEN"] = token
         if session_id is None:
-            env.pop("CLAUDE_CODE_SESSION_ID", None)
+            for k in ("CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "T3CODE_THREAD_ID"):
+                env.pop(k, None)
         else:
             env["CLAUDE_CODE_SESSION_ID"] = session_id
         return subprocess.run(

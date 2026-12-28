@@ -142,7 +142,10 @@ class Claiming:
 
     def env(self) -> dict:
         base = {k: v for k, v in os.environ.items()
-                if k not in ("TMUX", "TMUX_PANE", "QUARTERBACK_INSTANCE")}
+                if k not in ("TMUX", "TMUX_PANE", "QUARTERBACK_INSTANCE",
+                             "T3CODE_THREAD_ID", "QUARTERBACK_T3_ENVIRONMENT",
+                             "QUARTERBACK_T3_DISABLED")
+                and not k.startswith(("ANTIGRAVITY_", "GEMINI_"))}
         return {**base,
                 "PATH": f"{self.stub}:{os.environ['PATH']}",
                 "XDG_RUNTIME_DIR": str(self.run_dir),

@@ -40,6 +40,12 @@ import urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qbdata import board_client  # noqa: E402
+try:
+    from qbdata import default_session as _default_session  # noqa: E402
+except ImportError:
+    def _default_session() -> str | None:
+        return (os.environ.get("CLAUDE_CODE_SESSION_ID")
+                or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or None)
 
 RECORDED, REFUSED, UNKNOWN = 0, 1, 2
 
@@ -62,9 +68,9 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         prog="qb-end", description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
-    ap.add_argument("session", nargs="?", default=os.environ.get("CLAUDE_CODE_SESSION_ID"),
-                    help="the session key — its Claude Code session id "
-                         "(default: $CLAUDE_CODE_SESSION_ID)")
+    ap.add_argument("session", nargs="?", default=_default_session(),
+                    help="the session key — its Claude Code or Antigravity session id "
+                         "(default: $CLAUDE_CODE_SESSION_ID / $ANTIGRAVITY_CONVERSATION_ID)")
     ap.add_argument("--reason", default="finished", choices=REASONS,
                     help="why it stopped (default: finished)")
     ap.add_argument("--json", action="store_true",

@@ -90,6 +90,8 @@ def unpaned(tmp_path, monkeypatch):
     monkeypatch.delenv("CLAUDE_CODE_MESSAGING_SOCKET", raising=False)
     monkeypatch.setenv("XDG_RUNTIME_DIR", str(tmp_path))
     monkeypatch.delenv("QUARTERBACK_INSTANCE", raising=False)
+    monkeypatch.delenv("ANTIGRAVITY_CONVERSATION_ID", raising=False)
+    monkeypatch.delenv("T3CODE_THREAD_ID", raising=False)
 
 
 # ------------------------------------------------------------- reading a pane
@@ -322,3 +324,12 @@ def test_t3_scoped_provider_uses_bridge_identity(srv, monkeypatch):
         srv.pull_session(None, "sha")
     monkeypatch.delenv("QUARTERBACK_T3_ENVIRONMENT")
     assert srv.resolve_key() == "shared"
+
+
+def test_antigravity_conversation_id_used_when_no_claude_or_t3_session(srv, unpaned, monkeypatch):
+    monkeypatch.delenv("CLAUDE_CODE_SESSION_ID", raising=False)
+    monkeypatch.delenv("T3CODE_THREAD_ID", raising=False)
+    monkeypatch.delenv("QUARTERBACK_T3_ENVIRONMENT", raising=False)
+    monkeypatch.setenv("ANTIGRAVITY_CONVERSATION_ID", "675613eb-5a7f-49a0-b27c-09f7b0f573b2")
+    assert srv.resolve_session() == "675613eb-5a7f-49a0-b27c-09f7b0f573b2"
+    assert srv.resolve_key() == "675613eb"

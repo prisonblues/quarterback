@@ -1,0 +1,29 @@
+{
+  "quarterback": {
+    "SessionStart": [
+      { "type": "command", "command": "@QB_HOOK@ --format agy SessionStart" }
+    ],
+    "PreInvocation": [
+      { "type": "command", "command": "@QB_HOOK@ --format agy PreInvocation" }
+    ],
+    "PreToolUse": [
+      {
+        "matcher": "run_command|invoke_subagent",
+        "hooks": [
+          { "type": "command", "command": "@QB_HOOK@ --format agy PreToolUse" }
+        ]
+      }
+    ],
+    "PostToolUse": [
+      {
+        "matcher": "*",
+        "hooks": [
+          { "type": "command", "command": "@QB_HOOK@ --format agy PostToolUse" }
+        ]
+      }
+    ],
+    "Stop": [
+      { "type": "command", "command": "@QB_HOOK@ --format agy Stop" }
+    ]
+  }
+}

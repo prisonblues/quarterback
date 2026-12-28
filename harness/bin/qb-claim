@@ -70,6 +70,12 @@ import urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qbdata import board_client, lapsed_redirect, repo_slug  # noqa: E402
+try:
+    from qbdata import default_session as _default_session  # noqa: E402
+except ImportError:
+    def _default_session() -> str | None:
+        return (os.environ.get("CLAUDE_CODE_SESSION_ID")
+                or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or None)
 
 TAKEN, HELD, UNKNOWN = 0, 1, 2
 
@@ -116,8 +122,8 @@ def main() -> int:
                          "a caller that is not picking the work up — a review round "
                          "holding the PR it is reading. Implies --no-gh-title, since "
                          "the item is the title's only consumer")
-    ap.add_argument("--session", default=os.environ.get("CLAUDE_CODE_SESSION_ID") or None,
-                    help="your session id (default: $CLAUDE_CODE_SESSION_ID)")
+    ap.add_argument("--session", default=_default_session(),
+                    help="your session id (default: $CLAUDE_CODE_SESSION_ID / $ANTIGRAVITY_CONVERSATION_ID)")
     ap.add_argument("--json", action="store_true",
                     help="print the board's whole answer on stdout instead of the id")
     ap.add_argument("--quiet", "-q", action="store_true",
