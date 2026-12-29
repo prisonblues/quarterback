@@ -331,9 +331,16 @@ def main() -> int:
     ap = argparse.ArgumentParser(
         prog="qb-status", description=__doc__,
         formatter_class=argparse.RawDescriptionHelpFormatter)
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    try:
+        from qbdata import default_session as _default_session
+    except ImportError:
+        def _default_session() -> str | None:
+            return (os.environ.get("CLAUDE_CODE_SESSION_ID")
+                    or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or None)
     ap.add_argument("session", nargs="?",
-                    default=os.environ.get("CLAUDE_CODE_SESSION_ID"),
-                    help="the session key (default: $CLAUDE_CODE_SESSION_ID)")
+                    default=_default_session(),
+                    help="the session key (default: $CLAUDE_CODE_SESSION_ID / $ANTIGRAVITY_CONVERSATION_ID)")
     ap.add_argument("--json", action="store_true",
                     help="print the whole answer, both sources, on stdout")
     ap.add_argument("--quiet", "-q", action="store_true",

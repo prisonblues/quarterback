@@ -81,7 +81,15 @@ set -uo pipefail
 # which board it belongs to, and guessing points the report at another island's.
 
 STAGE_DIR="${QB_SESSION_STAGE_DIR:-${XDG_CACHE_HOME:-$HOME/.cache}/claude-code/session-stage}"
-SESSION_ID="${CLAUDE_CODE_SESSION_ID:-}"
+SESSION_ID="${CLAUDE_CODE_SESSION_ID:-${ANTIGRAVITY_CONVERSATION_ID:-}}"
+if [[ -n "${T3CODE_THREAD_ID:-}" && -n "${QUARTERBACK_T3_ENVIRONMENT:-}" && "${QUARTERBACK_T3_DISABLED:-}" != "1" ]] \
+   && command -v jq >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; then
+    _frame=$(jq -anc --arg e "$QUARTERBACK_T3_ENVIRONMENT" --arg t "$T3CODE_THREAD_ID" '$e, $t' 2>/dev/null) || _frame=""
+    if [[ -n "$_frame" ]]; then
+        _digest=$(printf '[%s, %s]' "${_frame%%$'\n'*}" "${_frame#*$'\n'}" | sha256sum 2>/dev/null) || _digest=""
+        [[ -n "$_digest" ]] && SESSION_ID="t3-${_digest:0:32}"
+    fi
+fi
 
 usage() { sed -n '4,9p' "$0" | sed 's/^# \{0,1\}//'; }
 

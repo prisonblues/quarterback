@@ -5834,3 +5834,27 @@ Codex, Claude and Antigravity use the same list reader for visible threads.
 Native hook coverage depends on what the provider passes to its subprocesses.
 GUI and headless provider launches still need live verification. Independent
 review and landing rules apply in every mode.
+
+### Antigravity (`agy`) direct & T3 Code wiring
+
+`qb-agy-setup` wires quarterback into Antigravity for both direct `agy` CLI sessions
+and T3 Code's Antigravity provider (`agy acp --gemini-dir ~/.t3/userdata/providers/antigravity/<hash>`):
+
+- Merges `harness/agy/hooks-fragment.json` (`quarterback` top-level hook entry calling
+  `qb-hook --format agy`) into `~/.gemini/config/hooks.json`, and links (or merges) it
+  into any existing `~/.t3/userdata/providers/antigravity/*/config/hooks.json`.
+- Registers `qb-mcp` in `~/.gemini/config/mcp_config.json` (which T3 Code already symlinks
+  into its Antigravity provider config directory).
+- `programs.quarterback-harness.agy` installs `~/.gemini/config/skills/quarterback/SKILL.md`
+  (inherited automatically by both direct `agy` and T3 Code via `skills.json`) and runs
+  `qb-agy-setup` at Home Manager activation.
+- Set `programs.quarterback-harness.board.t3Environment` (or `QUARTERBACK_T3_ENVIRONMENT`
+  in `~/.config/quarterback/config`) so T3's per-thread `agy acp` processes share one
+  `t3-<hash>` board identity across hooks, MCP calls (`qb-mcp`), and CLI helpers.
+- `qb-hook --format agy` maps Antigravity's camelCase protojson events (`SessionStart`,
+  `PreInvocation` at `invocationNum == 0`, `PreToolUse` on `run_command|invoke_subagent`,
+  `PostToolUse`, `Stop`), emits strict protojson (`injectSteps` / `decision: "deny"`),
+  and spools mid-turn `PostToolUse` ask/catch-up notes so the next `PreInvocation`
+  delivers them without overwriting tool output.
+- Use `qb-agy-setup --check` to verify direct `agy` and T3 provider hook wiring, and
+  `qb-agy-setup --print-fragment` to inspect the resolved `hooks.json` fragment.

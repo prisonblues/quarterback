@@ -1,0 +1,321 @@
+#!/usr/bin/env bash
+# Wire quarterback into Antigravity (`agy`)'s LOOSE user configs — both direct `agy`
+# (~/.gemini/config/) and T3 Code's per-provider Antigravity config directories
+# (~/.t3/userdata/providers/antigravity/*/config/).
+#
+# WHY THIS IS A SCRIPT AND NOT `home.file`. ~/.gemini/config/hooks.json and
+# ~/.gemini/config/mcp_config.json have several writers: the user edits them, `agy mcp`
+# writes to them, and T3 Code symlinks mcp_config.json into its provider dir. A store
+# symlink would make them read-only and break the CLI, so we perform surgical, idempotent,
+# fail-soft JSON merges — matching `qb-claude-setup`'s contract.
+#
+#   qb-agy-setup                   wire it (the home-manager activation's entry point)
+#   qb-agy-setup --check           are the HOOKS wired, and to THIS install? (exit codes)
+#   qb-agy-setup --print-fragment  the hooks.json fragment, paths resolved
+#
+# --check reads ~/.gemini/config/hooks.json (and any existing T3 Antigravity provider
+# dirs under $QB_T3_DIR or ~/.t3). It deliberately says nothing about MCP registration or
+# the workflow skill, mirroring `qb-claude-setup --check`.
+#
+# Options:
+#   --mcp auto|always|never   register the stdio MCP server in ~/.gemini/config/mcp_config.json.
+#                             `auto` (default) registers it only when the shim can start
+#                             (mcp/.venv/bin/python exists).
+#   --hook PATH               the qb-hook to wire (default: the sibling of this script)
+#   --fragment PATH           the hooks fragment (default: the one this install ships)
+#   --t3-dir PATH             T3 base dir to scan for Antigravity provider configs
+#                             (default: $QB_T3_DIR or ~/.t3)
+#
+# Exit codes — a contract, because `qb-doctor` reads them:
+#   0  everything this mode checked is wired, and wired to THIS install
+#   1  something is missing (or unreadable): direct agy or a T3 provider dir is deaf
+#   2  everything is wired, but to a DIFFERENT qb-hook (or matcher) than this install's
+# The default (wiring) mode always exits 0. It runs inside a home-manager activation and
+# a coordination board must never be the reason a switch fails.
+set -uo pipefail
+
+MODE=wire
+MCP_MODE=auto
+HOOK="${QB_HOOK:-}"
+FRAG="${QB_AGY_FRAGMENT:-}"
+T3_DIR="${QB_T3_DIR:-$HOME/.t3}"
+
+usage() {
+  local line
+  while IFS= read -r line; do
+    case "$line" in
+      '#!'*) continue ;;
+      '#'*)  line="${line#\#}"; printf '%s\n' "${line# }" ;;
+      *)     break ;;
+    esac
+  done < "$0"
+}
+
+need_value() {   # need_value <count> <flag> <what>
+  [ "$1" -ge 2 ] && return 0
+  echo "qb-agy-setup: $2 needs $3" >&2
+  exit 64
+}
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --check)          MODE=check ;;
+    --print-fragment) MODE=fragment ;;
+    --mcp)            need_value $# --mcp "a value (auto|always|never)"; MCP_MODE="$2"; shift ;;
+    --hook)           need_value $# --hook "a path"; HOOK="$2"; shift ;;
+    --fragment)       need_value $# --fragment "a path"; FRAG="$2"; shift ;;
+    --t3-dir)         need_value $# --t3-dir "a path"; T3_DIR="$2"; shift ;;
+    -h|--help)        usage; exit 0 ;;
+    *) echo "qb-agy-setup: unknown argument: $1" >&2; exit 64 ;;
+  esac
+  shift
+done
+case "$MCP_MODE" in auto|always|never) ;; *)
+  echo "qb-agy-setup: --mcp takes auto, always or never (got: $MCP_MODE)" >&2; exit 64 ;;
+esac
+
+GDIR="${GEMINI_CONFIG_DIR:-$HOME/.gemini/config}"
+H="$GDIR/hooks.json"
+M="$GDIR/mcp_config.json"
+
+self_dir_with() {   # self_dir_with <sibling name>: echo the dir, or fail
+  local p="$0" d
+  for _ in 1 2 3 4 5 6 7 8; do
+    d="$(cd -P "$(dirname "$p")" 2>/dev/null && pwd)" || return 1
+    [ -e "$d/$1" ] && { printf '%s\n' "$d"; return 0; }
+    [ -L "$p" ] || return 1
+    p="$(readlink "$p")"
+    case "$p" in /*) ;; *) p="$d/$p" ;; esac
+  done
+  return 1
+}
+
+if [ -z "$HOOK" ]; then
+  _bin="$(self_dir_with qb-hook)" \
+    || { echo "qb-agy-setup: no qb-hook beside $0 — broken install" >&2; exit 1; }
+  HOOK="$(readlink -f -- "$_bin/qb-hook" 2>/dev/null || printf '%s' "$_bin/qb-hook")"
+fi
+
+if [ -z "$FRAG" ]; then
+  _real="$(readlink -f -- "$0" 2>/dev/null || printf '%s' "$0")"
+  _realdir="$(dirname "$_real")"
+  _walked="$(self_dir_with qb-hook)" || _walked=""
+  for _c in "$_realdir/../share/quarterback-harness/agy" "$_realdir/../agy" \
+            "$_walked/../share/quarterback-harness/agy" "$_walked/../agy"; do
+    [ -r "$_c/hooks-fragment.json" ] && { FRAG="$_c/hooks-fragment.json"; break; }
+  done
+fi
+[ -n "$FRAG" ] && [ -r "$FRAG" ] || {
+  echo "qb-agy-setup: cannot find hooks-fragment.json (looked beside $HOOK)" >&2
+  [ "$MODE" = wire ] && exit 0 || exit 1
+}
+
+command -v jq >/dev/null 2>&1 || {
+  echo "qb-agy-setup: jq is not on PATH — nothing wired" >&2
+  [ "$MODE" = wire ] && exit 0 || exit 1
+}
+
+resolved_fragment() {
+  jq --arg hook "$HOOK" '
+    def resolve: walk(if type == "string" then gsub("@QB_HOOK@"; $hook) else . end);
+    resolve' "$FRAG"
+}
+
+case "$MODE" in fragment) resolved_fragment; exit $?; esac
+
+NEVENTS=$(resolved_fragment | jq -r '.quarterback | keys_unsorted | map(select(. != "enabled")) | length' 2>/dev/null)
+case "$NEVENTS" in ''|0|*[!0-9]*)
+  echo "qb-agy-setup: $FRAG wires no hook events — nothing to do" >&2
+  [ "$MODE" = wire ] && exit 0 || exit 1 ;;
+esac
+
+# Read an existing JSON file, treating an absent or 0-byte file as `{}`.
+# Antigravity initializes ~/.gemini/config/mcp_config.json as a 0-byte file, so
+# empty must be treated as empty object rather than "not valid JSON".
+read_json_or_empty() {
+  local path="$1"
+  if [ ! -e "$path" ] || [ ! -s "$path" ]; then
+    printf '{}\n'
+    return 0
+  fi
+  jq -e 'type == "object"' "$path" >/dev/null 2>&1 || return 1
+  cat "$path"
+}
+
+# Check one hooks.json file against the resolved fragment. Sets caller's `missing`/`other`.
+check_hooks_file() {
+  local file="$1" label="$2" rows ev want cmd wantm matcher
+  if [ ! -r "$file" ] || [ ! -s "$file" ]; then
+    printf 'MISSING  %-22s no %s — %s is deaf\n' "$label" "$file" "$label"
+    missing=1
+    return
+  fi
+  if ! jq -e 'type == "object"' "$file" >/dev/null 2>&1; then
+    printf 'MISSING  %-22s %s is not a valid JSON object\n' "$label" "$file"
+    missing=1
+    return
+  fi
+  rows=$(
+    jq -r --slurpfile frag <(resolved_fragment) '
+      def event_info($ev; $arr):
+        if ($arr | type) != "array" then ["", ""]
+        elif ($ev == "PreToolUse" or $ev == "PostToolUse") then
+          ([ $arr[]? | select(type == "object")
+             | . as $g
+             | ($g.hooks? // [])[]? | select(type == "object")
+             | [(.command? // ""), ($g.matcher? // "")] ] | first) // ["", ""]
+        else
+          ([ $arr[]? | select(type == "object")
+             | [(.command? // ""), ""] ] | first) // ["", ""]
+        end;
+      . as $live
+      | ($live.quarterback // {}) as $q
+      | $frag[0].quarterback
+      | keys_unsorted[] | select(. != "enabled") as $e
+      | event_info($e; $frag[0].quarterback[$e]) as $w
+      | (if ($q | type) == "object" and ($q.enabled != false)
+         then event_info($e; $q[$e]) else ["", ""] end) as $g
+      | [ $e, $w[0], $g[0], $w[1], $g[1] ]
+      | join("\u001f")' "$file" 2>/dev/null
+  ) || rows=""
+  if [ "$(printf '%s\n' "$rows" | grep -c .)" != "$NEVENTS" ]; then
+    printf 'MISSING  %-22s could not read %s hook events out of %s\n' "$label" "$NEVENTS" "$file"
+    missing=1
+    return
+  fi
+  while IFS=$'\037' read -r ev want cmd wantm matcher; do
+    [ -n "$ev" ] || continue
+    local col="$ev"
+    [ "$label" = "agy" ] || col="$label/$ev"
+    if [ -z "$cmd" ]; then
+      printf 'MISSING  %-22s no quarterback hook entry — %s is deaf on %s\n' "$col" "$label" "$ev"
+      missing=1
+    elif [ "$cmd" = "$want" ] && [ "$matcher" != "$wantm" ]; then
+      printf 'SKEW     %-22s matcher %s — this install wires %s\n' \
+        "$col" "${matcher:-<every tool>}" "${wantm:-<every tool>}"
+      other=1
+    elif [ "$cmd" = "$want" ]; then
+      printf 'ok       %-22s %s\n' "$col" "$cmd"
+    else
+      printf 'SKEW     %-22s %s\n' "$col" "$cmd"
+      printf '         %-22s (this install wires %s)\n' "" "$want"
+      other=1
+    fi
+  done <<< "$rows"
+}
+
+merge_hooks_file() {
+  local target="$1" tmp live
+  if ! live=$(read_json_or_empty "$target"); then
+    echo "qb-agy-setup: $target is not a valid JSON object — left it alone rather than guessing" >&2
+    return 1
+  fi
+  tmp=$(mktemp) || return 1
+  if jq -n --argjson live "$live" --slurpfile frag <(resolved_fragment) '
+      $live | .quarterback = $frag[0].quarterback
+    ' > "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+    if [ -f "$target" ] && cmp -s "$tmp" "$target"; then
+      :
+    else
+      install -m 600 "$tmp" "$target" && echo "qb-agy-setup: wired $NEVENTS hook events → $target"
+    fi
+  else
+    echo "qb-agy-setup: hooks.json merge failed for $target — left unchanged" >&2
+    rm -f "$tmp" 2>/dev/null
+    return 1
+  fi
+  rm -f "$tmp" 2>/dev/null
+  return 0
+}
+
+# ---- --check ----------------------------------------------------------------
+if [ "$MODE" = check ]; then
+  missing=0; other=0
+  check_hooks_file "$H" "agy"
+  if [ -d "$T3_DIR/userdata/providers/antigravity" ]; then
+    for _pdir in "$T3_DIR/userdata/providers/antigravity"/*/config; do
+      [ -d "$_pdir" ] || continue
+      _pid=$(basename "$(dirname "$_pdir")")
+      check_hooks_file "$_pdir/hooks.json" "t3:${_pid:0:8}"
+    done
+  fi
+  [ "$missing" = 1 ] && exit 1
+  [ "$other" = 1 ] && exit 2
+  exit 0
+fi
+
+# ---- wire: ~/.gemini/config/hooks.json --------------------------------------
+mkdir -p "$GDIR" 2>/dev/null
+merge_hooks_file "$H" || true
+
+# ---- wire: ~/.gemini/config/mcp_config.json ---------------------------------
+if [ "$MCP_MODE" != never ]; then
+  if _mcp_bin="$(self_dir_with qb-mcp)"; then
+    _mcp="$(readlink -f -- "$_mcp_bin/qb-mcp" 2>/dev/null || printf '%s' "$_mcp_bin/qb-mcp")"
+  else
+    _mcp_bin=""; _mcp=""
+  fi
+  if [ -z "$_mcp_bin" ]; then
+    echo "qb-agy-setup: no qb-mcp beside $0 — MCP not registered" >&2
+  else
+    _repo="${QUARTERBACK_REPO:-}"
+    if [ -z "$_repo" ]; then
+      _cfg="${QUARTERBACK_CONFIG:-${XDG_CONFIG_HOME:-$HOME/.config}/quarterback/config}"
+      [ -r "$_cfg" ] && _repo=$(
+        # shellcheck disable=SC1090
+        . "$_cfg" >/dev/null 2>&1; printf '%s' "${QUARTERBACK_REPO:-}")
+    fi
+    _repo="${_repo:-$HOME/source/quarterback}"
+    if [ "$MCP_MODE" = always ] || [ -x "$_repo/mcp/.venv/bin/python" ]; then
+      if ! _live_mcp=$(read_json_or_empty "$M"); then
+        echo "qb-agy-setup: $M is not a valid JSON object — left it alone rather than guessing" >&2
+      else
+        tmp=$(mktemp) || tmp=""
+        if [ -n "$tmp" ] && jq -n --argjson live "$_live_mcp" --arg cmd "$_mcp" '
+              $live
+              | .mcpServers = (.mcpServers // {})
+              | .mcpServers.quarterback = {command:$cmd, args:[], env:{}}
+            ' > "$tmp" 2>/dev/null && [ -s "$tmp" ]; then
+          cmp -s "$tmp" "$M" 2>/dev/null \
+            || { install -m 600 "$tmp" "$M" \
+                 && echo "qb-agy-setup: quarterback MCP → $_mcp in $M"; }
+        else
+          echo "qb-agy-setup: mcp_config.json jq failed — left unchanged" >&2
+        fi
+        rm -f "$tmp" 2>/dev/null
+      fi
+    else
+      echo "qb-agy-setup: MCP not registered — no interpreter at $_repo/mcp/.venv/bin/python." >&2
+      echo "       Build it with: cd $_repo/mcp && uv venv --python 3.12 .venv && uv pip install -e ." >&2
+      echo "       Then rebuild, or pass --mcp always to register it ahead of the venv." >&2
+    fi
+  fi
+fi
+
+# ---- wire: T3 Code Antigravity provider directories -------------------------
+# T3 launches `agy acp --gemini-dir ~/.t3/userdata/providers/antigravity/<hash>`.
+# T3 symlinks mcp_config.json into that config dir, but not hooks.json. Mirror
+# that symlink when absent (or already pointing at our hooks.json); if a user
+# maintains a separate regular hooks.json there, merge our `quarterback` entry
+# into it surgically rather than clobbering it.
+if [ -d "$T3_DIR/userdata/providers/antigravity" ]; then
+  for _pdir in "$T3_DIR/userdata/providers/antigravity"/*/config; do
+    [ -d "$_pdir" ] || continue
+    _th="$_pdir/hooks.json"
+    if [ -L "$_th" ]; then
+      _cur=$(readlink "$_th" 2>/dev/null || true)
+      if [ "$_cur" != "$H" ]; then
+        ln -sfn "$H" "$_th" && echo "qb-agy-setup: linked $_th → $H"
+      fi
+    elif [ ! -e "$_th" ] || [ ! -s "$_th" ]; then
+      ln -sfn "$H" "$_th" && echo "qb-agy-setup: linked $_th → $H"
+    else
+      merge_hooks_file "$_th" || true
+    fi
+    if [ "$MCP_MODE" != never ] && [ -s "$M" ] && [ ! -e "$_pdir/mcp_config.json" ] && [ ! -L "$_pdir/mcp_config.json" ]; then
+      ln -sfn "$M" "$_pdir/mcp_config.json" && echo "qb-agy-setup: linked $_pdir/mcp_config.json → $M"
+    fi
+  done
+fi
+
+exit 0

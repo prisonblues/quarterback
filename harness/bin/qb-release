@@ -54,6 +54,12 @@ import urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qbdata import board_client, repo_slug  # noqa: E402
+try:
+    from qbdata import default_session as _default_session  # noqa: E402
+except ImportError:
+    def _default_session() -> str | None:
+        return (os.environ.get("CLAUDE_CODE_SESSION_ID")
+                or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or None)
 
 RELEASED, REFUSED, UNKNOWN = 0, 1, 2
 
@@ -111,8 +117,8 @@ def main() -> int:
                          "the one the checkout is on")
     ap.add_argument("--repo-path", default=".",
                     help="the checkout whose origin remote names the repo")
-    ap.add_argument("--session", default=os.environ.get("CLAUDE_CODE_SESSION_ID") or None,
-                    help="your session id (default: $CLAUDE_CODE_SESSION_ID). A claim "
+    ap.add_argument("--session", default=_default_session(),
+                    help="your session id (default: $CLAUDE_CODE_SESSION_ID / $ANTIGRAVITY_CONVERSATION_ID). A claim "
                          "that named a session is owned by it; the checkout claim "
                          "names none and belongs to the machine")
     ap.add_argument("--json", action="store_true",

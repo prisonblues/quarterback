@@ -108,7 +108,8 @@ def board_client():
     return _Client(), None
 """)
     env = {**os.environ}
-    env.pop("CLAUDE_CODE_SESSION_ID", None)
+    for k in ("CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "T3CODE_THREAD_ID"):
+        env.pop(k, None)
     if session_env is not None:
         env["CLAUDE_CODE_SESSION_ID"] = session_env
     if spawn:

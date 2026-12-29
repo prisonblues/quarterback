@@ -881,12 +881,36 @@ def key_slug(value: str) -> str:
     return re.sub(r"^[._~-]+", "", flat)[:40]
 
 
+def t3_scoped_session() -> str | None:
+    """Thread-scoped board session id when running inside a dedicated T3 provider."""
+    if os.environ.get("QUARTERBACK_T3_DISABLED") == "1":
+        return None
+    env = os.environ.get("QUARTERBACK_T3_ENVIRONMENT", "").strip()
+    thread = os.environ.get("T3CODE_THREAD_ID", "").strip()
+    if not env or not thread:
+        return None
+    import hashlib
+    wire = json.dumps([env, thread]).encode()
+    return "t3-" + hashlib.sha256(wire).hexdigest()[:32]
+
+
+def default_session() -> str | None:
+    """This agent's session id from the environment, across Claude, T3, and agy."""
+    return (t3_scoped_session()
+            or (os.environ.get("CLAUDE_CODE_SESSION_ID") or "").strip()
+            or (os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or "").strip()
+            or None)
+
+
 def instance_key() -> str:
-    """This agent's instance label, as `qb-hook` derives it: the slugged explicit
-    label, or — when there is none, or it slugs to nothing — the slugged first 8
-    of the session id."""
+    """This agent's instance label, as `qb-hook` derives it: the T3 thread session
+    when scoped, else the slugged explicit label, or — when there is none, or it
+    slugs to nothing — the slugged first 8 of the session id."""
+    t3 = t3_scoped_session()
+    if t3:
+        return t3
     explicit = os.environ.get("QUARTERBACK_INSTANCE", "")
-    session = os.environ.get("CLAUDE_CODE_SESSION_ID", "")
+    session = default_session() or ""
     return key_slug(explicit) or key_slug(session[:8])
 
 
@@ -2086,8 +2110,7 @@ def viewer_session() -> str:
     own; otherwise a per-process id, which matches no claim — which is the point,
     not a shortcoming.
     """
-    return ((os.environ.get("CLAUDE_CODE_SESSION_ID") or "").strip()
-            or f"qb-dash:{os.getpid()}")
+    return default_session() or f"qb-dash:{os.getpid()}"
 
 
 def fetch_plan(client, session: str | None = None) -> tuple[dict, str | None]:

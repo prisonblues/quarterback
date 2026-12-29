@@ -68,6 +68,12 @@ import urllib.error
 
 sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from qbdata import board_client, lapsed_redirect, repo_slug  # noqa: E402
+try:
+    from qbdata import default_session as _default_session  # noqa: E402
+except ImportError:
+    def _default_session() -> str | None:
+        return (os.environ.get("CLAUDE_CODE_SESSION_ID")
+                or os.environ.get("ANTIGRAVITY_CONVERSATION_ID") or None)
 
 TOOK, NOTHING, UNKNOWN = 0, 1, 2
 
@@ -122,8 +128,8 @@ def main() -> int:
                     help="the checkout whose origin remote names the scope")
     ap.add_argument("--exact", action="store_true",
                     help="this scope only — do not widen to the fleet-wide items")
-    ap.add_argument("--session", default=os.environ.get("CLAUDE_CODE_SESSION_ID") or None,
-                    help="your session id (default: $CLAUDE_CODE_SESSION_ID). A plan "
+    ap.add_argument("--session", default=_default_session(),
+                    help="your session id (default: $CLAUDE_CODE_SESSION_ID / $ANTIGRAVITY_CONVERSATION_ID). A plan "
                          "claim is owned by the session, so this is required")
     ap.add_argument("--ttl", type=int, default=None,
                     help="seconds the claim holds without a renew (default: the board's)")

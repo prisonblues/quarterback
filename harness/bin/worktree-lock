@@ -329,7 +329,16 @@ worktree_lock_main() {
     # afterwards sees a holder and refuses, or the teardown holds the lock and
     # this waits, and then finds no tree and says so — which is a failure the
     # caller can act on, rather than a directory disappearing mid-session.
-    [[ -n "${CLAUDE_CODE_SESSION_ID:-}" ]] || {
+    local _session_id="${CLAUDE_CODE_SESSION_ID:-${ANTIGRAVITY_CONVERSATION_ID:-}}"
+    if [[ -n "${T3CODE_THREAD_ID:-}" && -n "${QUARTERBACK_T3_ENVIRONMENT:-}" && "${QUARTERBACK_T3_DISABLED:-}" != "1" ]] \
+       && command -v jq >/dev/null 2>&1 && command -v sha256sum >/dev/null 2>&1; then
+        local _frame _digest
+        if _frame=$(jq -anc --arg e "$QUARTERBACK_T3_ENVIRONMENT" --arg t "$T3CODE_THREAD_ID" '$e, $t' 2>/dev/null); then
+            _digest=$(printf '[%s, %s]' "${_frame%%$'\n'*}" "${_frame#*$'\n'}" | sha256sum 2>/dev/null) || _digest=""
+            [[ -n "$_digest" ]] && _session_id="t3-${_digest:0:32}"
+        fi
+    fi
+    [[ -n "$_session_id" ]] || {
         echo "worktree-lock: --enter needs \$CLAUDE_CODE_SESSION_ID (who is entering?)" >&2
         return 2
     }
@@ -367,7 +376,7 @@ worktree_lock_main() {
         worktree_lock_release
         return 2
     }
-    marker="$marker_dir/$CLAUDE_CODE_SESSION_ID"
+    marker="$marker_dir/$_session_id"
     # ABSOLUTE, because `worktree-holder` compares the marker's CONTENT against the
     # worktree path as a string. A relative spelling matches nothing there, and the
     # session it names is then invisible to every teardown on the box — the exact
@@ -382,7 +391,7 @@ worktree_lock_main() {
     # is the one that never runs. Kept here even though this is a script, so the
     # rule stays in one place rather than being rediscovered by whoever copies it.
     if printf '%s' "$written" | tee "$marker" >/dev/null 2>&1; then
-        echo "worktree-lock: session ${CLAUDE_CODE_SESSION_ID:0:8} is now recorded in $written"
+        echo "worktree-lock: session ${_session_id:0:8} is now recorded in $written"
         worktree_lock_release
         return 0
     fi

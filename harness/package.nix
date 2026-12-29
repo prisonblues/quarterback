@@ -92,6 +92,7 @@ stdenvNoCC.mkDerivation {
     # installed harness creates worktrees with no stash guard and no pre-push
     # guard at all — quietly, because create-worktree's call is best-effort.
     cp -r loops commands templates claude githooks $out/share/quarterback-harness/
+    cp -r agy $out/share/quarterback-harness/
     install -m 0644 worktree.example.json README.md $out/share/quarterback-harness/
 
     runHook postInstall

@@ -160,6 +160,7 @@ def resolve_session() -> str | None:
     return (scoped_session()
             or pane_session()
             or os.environ.get("CLAUDE_CODE_SESSION_ID", "").strip()
+            or os.environ.get("ANTIGRAVITY_CONVERSATION_ID", "").strip()
             or None)
 
 

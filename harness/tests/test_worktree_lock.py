@@ -554,7 +554,8 @@ def test_entering_a_tree_that_has_already_gone_says_so(repo, worktree, tmp_path)
 
 def test_entering_needs_to_know_who_is_entering(worktree, tmp_path):
     env = env_for(tmp_path)
-    env.pop("CLAUDE_CODE_SESSION_ID", None)
+    for k in ("CLAUDE_CODE_SESSION_ID", "ANTIGRAVITY_CONVERSATION_ID", "T3CODE_THREAD_ID"):
+        env.pop(k, None)
     proc = subprocess.run([str(LOCK), "--enter", str(worktree)], capture_output=True,
                           text=True, env=env, check=False)
     assert proc.returncode == 2
