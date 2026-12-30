@@ -31,7 +31,7 @@ import time
 
 EXIT_USAGE, EXIT_NEVER, EXIT_TIMEOUT = 2, 3, 4
 DEFAULTS = {"dir": "/tmp/heavy-slot", "budget": "", "reserve": "12G", "min_free": "2G",
-            "quick_reserve": "0"}
+            "quick_reserve": "0", "quick_free": ""}
 CONFIG_FILES = ("/etc/heavy-slot.conf", "~/.config/heavy-slot.conf")
 POLL_SECONDS = 2.0
 #: CPython ignores these at start-up, and an ignored signal survives exec.
@@ -79,7 +79,7 @@ def load_config(env: dict) -> dict:
     for key in DEFAULTS:
         if env.get(f"HEAVY_SLOT_{key.upper()}"):
             cfg[key] = env[f"HEAVY_SLOT_{key.upper()}"]
-    for key in ("budget", "reserve", "min_free", "quick_reserve"):
+    for key in ("budget", "reserve", "min_free", "quick_reserve", "quick_free"):
         if cfg[key]:
             parse_size(cfg[key])
     return cfg
@@ -187,17 +187,18 @@ def room(cfg: dict, env: dict, holders: list[dict], quick: bool = False,
          others_wait: bool = False) -> tuple[int, dict]:
     """What a request may be granted now. `kept` is the quick lane's memory no quick job holds:
     no other job gets it, and while one waits a quick job gets nothing else, so neither lane
-    can starve the other."""
+    can starve the other. `quick_free` is how much of it other jobs must leave really free."""
     total, available = meminfo(env)
     budget = budget_of(cfg, total)
     reserved = sum(_size_of(h, "bytes") for h in holders)
-    free = min(budget - reserved, available - parse_size(cfg["min_free"]))
-    kept = max(0, parse_size(cfg["quick_reserve"])
-               - sum(_size_of(h, "bytes") for h in holders if h.get("lane") == "quick"))
+    unreserved, unused = budget - reserved, available - parse_size(cfg["min_free"])
+    quick_held = sum(_size_of(h, "bytes") for h in holders if h.get("lane") == "quick")
+    kept = max(0, parse_size(cfg["quick_reserve"]) - quick_held)
     if not quick:
-        free -= kept
-    elif others_wait:
-        free = min(free, kept)
+        quick_free = parse_size(cfg["quick_free"] or cfg["quick_reserve"])
+        free = min(unreserved - kept, unused - min(kept, max(0, quick_free - quick_held)))
+    else:
+        free = min(unreserved, unused, kept if others_wait else unreserved)
     return max(0, free), {"budget": budget, "reserved": reserved, "available": available,
                           "kept": kept}
 

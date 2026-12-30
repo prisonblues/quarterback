@@ -38,7 +38,7 @@ def box(tmp_path):
     set_mem(16, 12)
     env = {k: v for k, v in os.environ.items() if not k.startswith("HEAVY_SLOT_")}
     pinned = {"dir": str(tmp_path / "q"), "budget": "12G", "reserve": "4G", "min_free": "2G",
-              "quick_reserve": "0"}
+              "quick_reserve": "0", "quick_free": ""}
     env.update({f"HEAVY_SLOT_{k.upper()}": v for k, v in pinned.items()},
                HEAVY_SLOT_MEMINFO=str(meminfo), HOME=str(tmp_path))
     assert set(pinned) == set(hs.DEFAULTS), "pin every config key, or a host file leaks in"
@@ -211,6 +211,30 @@ def test_the_kept_memory_is_kept_in_real_free_memory_too(lanes):
     refused = run(env, "run", "--min", "2G", "--timeout", "0.05", "--", "true")
     assert refused.returncode == hs.EXIT_TIMEOUT and "4.0G kept for quick jobs" in refused.stderr
     assert run(quick, "run", "--min", "2G", "--timeout", "0.05", "--", "true").returncode == 0
+
+
+def test_a_host_can_keep_less_real_free_memory_than_the_quick_reserve(lanes):
+    env, quick, set_mem, _ = lanes
+    env["HEAVY_SLOT_QUICK_FREE"] = "2G"
+    set_mem(16, 7)  # 7 - 2 = 5G is really free, only 2G of it kept
+    held, grant = hold(env, "--min", "1G", "--max", "12G")
+    assert grant["grant_bytes"] == 3 * G
+    release(held)
+    set_mem(16, 14)
+    held, grant = hold(env, "--min", "1G", "--max", "12G")
+    assert grant["grant_bytes"] == 8 * G, "the budget still keeps the whole 4G"
+    release(held)
+
+
+def test_a_running_quick_job_counts_towards_the_real_memory_kept(lanes):
+    env, quick, set_mem, _ = lanes
+    env["HEAVY_SLOT_QUICK_FREE"] = "2G"
+    first, _ = hold(quick, "--min", "2G")
+    set_mem(16, 5)  # 5 - 2 = 3G is really free, and the quick job has its 2G
+    second, grant = hold(env, "--min", "1G", "--max", "12G")
+    assert grant["grant_bytes"] == 3 * G
+    release(second)
+    release(first)
 
 
 def test_a_quick_job_too_big_for_the_lane_takes_its_turn_with_the_rest(lanes):
