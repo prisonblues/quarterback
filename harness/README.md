@@ -5784,7 +5784,10 @@ then `~/.config/heavy-slot.conf`, then `HEAVY_SLOT_<KEY>`. `quick_reserve` (0 by
 that much of the budget, and of MemAvailable, for jobs that ask with `HEAVY_SLOT_LANE=quick`:
 they queue only behind each other, so a pull request's quick checks never wait for a long suite.
 A quick job may borrow the rest of the box while nothing else waits, never past the reserve while
-something does, and one whose `--min` is bigger than the reserve queues with the rest. Usage and exits: `heavy-slot --help`. The queue directory is trusted: only the host's own users (rich, `github-runner` and their agents) write it, so a malformed record is ignored and nothing more is defended against.
+something does, and one whose `--min` is bigger than the reserve queues with the rest. `quick_free`
+is how much of `quick_reserve` the other jobs must leave free in MemAvailable (all of it by
+default): set it to one quick job's size on a host whose memory is mostly used outside the queue,
+or the long jobs stop whenever free memory falls below the whole reserve. Usage and exits: `heavy-slot --help`. The queue directory is trusted: only the host's own users (rich, `github-runner` and their agents) write it, so a malformed record is ignored and nothing more is defended against.
 
 ### `qb-watch-pr` — hear about a PR instead of polling it (#822)
 
