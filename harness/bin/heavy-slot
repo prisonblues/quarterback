@@ -10,6 +10,9 @@ A job asks for memory and waits until it fits; see "heavy-slot" in harness/READM
       Prints the grant as one JSON line and holds it until its stdin closes.
   heavy-slot status [--json]
 
+HEAVY_SLOT_LANE=quick asks from the quick lane: where the host sets `quick_reserve`, that much
+memory is kept for quick jobs, so one never waits behind the long jobs.
+
 Exits: 0 granted, 2 usage or an unreadable config, meminfo or queue, 3 the min can never fit,
 4 the wait timed out, 126/127 CMD cannot be run. After the exec, `run` exits as CMD does.
 """
@@ -27,7 +30,8 @@ import sys
 import time
 
 EXIT_USAGE, EXIT_NEVER, EXIT_TIMEOUT = 2, 3, 4
-DEFAULTS = {"dir": "/tmp/heavy-slot", "budget": "", "reserve": "12G", "min_free": "2G"}
+DEFAULTS = {"dir": "/tmp/heavy-slot", "budget": "", "reserve": "12G", "min_free": "2G",
+            "quick_reserve": "0"}
 CONFIG_FILES = ("/etc/heavy-slot.conf", "~/.config/heavy-slot.conf")
 POLL_SECONDS = 2.0
 #: CPython ignores these at start-up, and an ignored signal survives exec.
@@ -75,7 +79,7 @@ def load_config(env: dict) -> dict:
     for key in DEFAULTS:
         if env.get(f"HEAVY_SLOT_{key.upper()}"):
             cfg[key] = env[f"HEAVY_SLOT_{key.upper()}"]
-    for key in ("budget", "reserve", "min_free"):
+    for key in ("budget", "reserve", "min_free", "quick_reserve"):
         if cfg[key]:
             parse_size(cfg[key])
     return cfg
@@ -179,12 +183,23 @@ def _size_of(entry: dict, key: str) -> int:
     return value if type(value) is int and value > 0 else 0
 
 
-def room(cfg: dict, env: dict, holders: list[dict]) -> tuple[int, dict]:
+def room(cfg: dict, env: dict, holders: list[dict], quick: bool = False,
+         others_wait: bool = False) -> tuple[int, dict]:
+    """What a request may be granted now. `kept` is the quick lane's memory no quick job holds:
+    no other job gets it, and while one waits a quick job gets nothing else, so neither lane
+    can starve the other."""
     total, available = meminfo(env)
     budget = budget_of(cfg, total)
     reserved = sum(_size_of(h, "bytes") for h in holders)
     free = min(budget - reserved, available - parse_size(cfg["min_free"]))
-    return max(0, free), {"budget": budget, "reserved": reserved, "available": available}
+    kept = max(0, parse_size(cfg["quick_reserve"])
+               - sum(_size_of(h, "bytes") for h in holders if h.get("lane") == "quick"))
+    if not quick:
+        free -= kept
+    elif others_wait:
+        free = min(free, kept)
+    return max(0, free), {"budget": budget, "reserved": reserved, "available": available,
+                          "kept": kept}
 
 
 def grant_for(want_min: int, want_max: int, unit: int, free: int) -> int:
@@ -199,8 +214,14 @@ def acquire(args, cfg: dict, env: dict) -> tuple[int, str, int]:
     """Wait for and take a reservation. Returns (lock fd, its file, granted bytes)."""
     d = open_dir(cfg)
     total = meminfo(env)[0]
+    quick_reserve = parse_size(cfg["quick_reserve"])
+    # A quick job too big for the lane queues with the rest.
+    quick = env.get("HEAVY_SLOT_LANE") == "quick" and args.min <= quick_reserve
+    lane = "quick" if quick else ""
     # MemAvailable never exceeds MemTotal, so no grant can be bigger than this.
     budget = min(budget_of(cfg, total), total - parse_size(cfg["min_free"]))
+    if not quick:
+        budget -= quick_reserve
     if args.min > budget:
         say(f"heavy-slot: {args.label} wants at least {fmt(args.min)}, more than this host "
             f"can ever grant ({fmt(budget)})")
@@ -208,7 +229,7 @@ def acquire(args, cfg: dict, env: dict) -> tuple[int, str, int]:
     # CLOCK_MONOTONIC is one clock for every process on the host, and never steps back.
     me = f"wait-{time.monotonic_ns():020d}-{os.getpid()}"
     fields = {"pid": os.getpid(), "uid": os.getuid(), "label": args.label, "min": args.min,
-              "max": args.max, "since": time.strftime("%Y-%m-%d %H:%M:%S %z")}
+              "max": args.max, "lane": lane, "since": time.strftime("%Y-%m-%d %H:%M:%S %z")}
     wait_fd = _publish(d, me, fields)
     deadline = time.monotonic() + args.timeout * 60 if args.timeout else None
     said = False
@@ -217,9 +238,10 @@ def acquire(args, cfg: dict, env: dict) -> tuple[int, str, int]:
         while True:
             fcntl.flock(admit, fcntl.LOCK_EX)
             try:
-                waiters = live(d, "wait-")
+                queue = live(d, "wait-")
+                waiters = [w for w in queue if (w.get("lane") or "") == lane]
                 holders = live(d, "res-")
-                free, why = room(cfg, env, holders)
+                free, why = room(cfg, env, holders, quick, len(waiters) < len(queue))
                 first = bool(waiters) and waiters[0]["file"] == me
                 grant = grant_for(args.min, args.max, args.unit, free) if first else 0
                 if grant:
@@ -236,8 +258,8 @@ def acquire(args, cfg: dict, env: dict) -> tuple[int, str, int]:
                 ahead = next((i for i, w in enumerate(waiters) if w["file"] == me), 0)
                 say(f"heavy-slot: {args.label} waiting for {fmt(args.min)}: budget "
                     f"{fmt(why['budget'])}, {fmt(why['reserved'])} reserved by "
-                    f"{len(holders)} holder(s), MemAvailable {fmt(why['available'])}, "
-                    f"{ahead} ahead")
+                    f"{len(holders)} holder(s), {fmt(why['kept'])} kept for quick jobs, "
+                    f"MemAvailable {fmt(why['available'])}, {ahead} ahead")
                 said = True
             time.sleep(POLL_SECONDS)
     finally:
@@ -289,11 +311,13 @@ def cmd_status(args, cfg, env) -> int:
         print(json.dumps({**why, "free": free, "holders": holders, "waiters": waiters}))
         return 0
     print(f"budget {fmt(why['budget'])}  reserved {fmt(why['reserved'])}  "
-          f"MemAvailable {fmt(why['available'])}  grantable {fmt(free)}")
+          f"MemAvailable {fmt(why['available'])}  grantable {fmt(free)}  "
+          f"kept for quick jobs {fmt(why['kept'])}")
     for kind, entries, size in (("holds", holders, "bytes"), ("waits", waiters, "min")):
         for e in entries:
             print(f"  {kind}  {fmt(_size_of(e, size)):>7}  pid {e.get('pid')}  "
-                  f"uid {e.get('uid')}  {e.get('label')}  since {e.get('since')}")
+                  f"uid {e.get('uid')}  {e.get('label')}  since {e.get('since')}"
+                  f"{'  quick' if e.get('lane') == 'quick' else ''}")
     return 0
 
 
