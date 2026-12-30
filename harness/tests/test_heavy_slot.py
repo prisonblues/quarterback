@@ -37,7 +37,8 @@ def box(tmp_path):
 
     set_mem(16, 12)
     env = {k: v for k, v in os.environ.items() if not k.startswith("HEAVY_SLOT_")}
-    pinned = {"dir": str(tmp_path / "q"), "budget": "12G", "reserve": "4G", "min_free": "2G"}
+    pinned = {"dir": str(tmp_path / "q"), "budget": "12G", "reserve": "4G", "min_free": "2G",
+              "quick_reserve": "0"}
     env.update({f"HEAVY_SLOT_{k.upper()}": v for k, v in pinned.items()},
                HEAVY_SLOT_MEMINFO=str(meminfo), HOME=str(tmp_path))
     assert set(pinned) == set(hs.DEFAULTS), "pin every config key, or a host file leaks in"
@@ -168,6 +169,82 @@ def test_a_min_the_host_can_never_grant_is_refused_at_once(box, budget, want, ca
     env["HEAVY_SLOT_BUDGET"] = budget
     r = run(env, "run", "--min", want, "--timeout", "0.05", "--", "true", timeout=5)
     assert r.returncode == hs.EXIT_NEVER and f"can ever grant ({cap})" in r.stderr
+
+
+@pytest.fixture
+def lanes(box):
+    """The box with 4G of its 12G kept for quick jobs: (normal env, quick env, set_mem, tmp)."""
+    env, set_mem, tmp = box
+    env["HEAVY_SLOT_QUICK_RESERVE"] = "4G"
+    set_mem(16, 14)
+    return env, {**env, "HEAVY_SLOT_LANE": "quick"}, set_mem, tmp
+
+
+def test_a_quick_job_gets_the_kept_memory_past_a_waiting_queue(lanes):
+    env, quick, _, tmp = lanes
+    first, grant = hold(env, "--min", "2G", "--max", "12G")
+    assert grant["grant_bytes"] == 8 * G, "the long job must leave the kept 4G"
+    waiter = spawn(env, "run", "--min", "2G", "--", "true", stderr=subprocess.DEVNULL)
+    wait_for(lambda: len(queued(tmp)) == 1, "the long job to queue")
+    second, grant = hold(quick, "--min", "2G", "--max", "9G")
+    assert grant["grant_bytes"] == 4 * G and waiter.poll() is None
+    release(second)
+    release(first)
+    assert waiter.wait(timeout=15) == 0
+
+
+def test_quick_jobs_use_a_free_box_but_only_the_kept_memory_while_others_wait(lanes):
+    env, quick, _, tmp = lanes
+    first, grant = hold(quick, "--min", "2G", "--max", "10G")
+    assert grant["grant_bytes"] == 10 * G, "nobody waits, so the lane may borrow"
+    long = spawn(env, "run", "--min", "6G", "--", "true", stderr=subprocess.DEVNULL)
+    wait_for(lambda: len(queued(tmp)) == 1, "the long job to queue")
+    r = run(quick, "run", "--min", "2G", "--timeout", "0.05", "--", "true")
+    assert r.returncode == hs.EXIT_TIMEOUT, "2G is free, and it belongs to the long job's turn"
+    release(first)
+    assert long.wait(timeout=15) == 0
+
+
+def test_the_kept_memory_is_kept_in_real_free_memory_too(lanes):
+    env, quick, set_mem, _ = lanes
+    set_mem(16, 7)  # 7 - 2 = 5G is really free, 4G of it kept
+    refused = run(env, "run", "--min", "2G", "--timeout", "0.05", "--", "true")
+    assert refused.returncode == hs.EXIT_TIMEOUT and "4.0G kept for quick jobs" in refused.stderr
+    assert run(quick, "run", "--min", "2G", "--timeout", "0.05", "--", "true").returncode == 0
+
+
+def test_a_quick_job_too_big_for_the_lane_takes_its_turn_with_the_rest(lanes):
+    _, quick, _, _ = lanes
+    held, _ = hold(quick, "--min", "5G", "--max", "12G")
+    assert reserved(quick) == 8 * G
+    release(held)
+
+
+def test_a_job_that_only_fits_in_the_kept_memory_is_refused_at_once(lanes):
+    env, _, _, _ = lanes
+    r = run(env, "run", "--min", "9G", "--", "true", timeout=5)
+    assert r.returncode == hs.EXIT_NEVER and "can ever grant (8.0G)" in r.stderr
+
+
+def test_a_host_that_keeps_nothing_has_one_queue(box):
+    env, _, tmp = box
+    first, _ = hold(env, "--min", "10G")
+    waiter = spawn(env, "run", "--min", "4G", "--", "true", stderr=subprocess.DEVNULL)
+    wait_for(lambda: len(queued(tmp)) == 1, "the first job to queue")
+    r = run({**env, "HEAVY_SLOT_LANE": "quick"}, "run", "--min", "1G", "--timeout", "0.05",
+            "--", "true")
+    assert r.returncode == hs.EXIT_TIMEOUT
+    release(first)
+    assert waiter.wait(timeout=15) == 0
+
+
+def test_status_names_the_quick_jobs_and_what_is_kept(lanes):
+    env, quick, _, _ = lanes
+    held, _ = hold(quick, "--min", "1G", "--label", "guards")
+    said = run(env, "status").stdout
+    release(held)
+    assert "grantable 8.0G  kept for quick jobs 3.0G" in said
+    assert [line for line in said.splitlines() if "guards" in line and line.endswith("  quick")]
 
 
 def test_a_timed_out_waiter_leaves_no_queue_entry_behind(box):

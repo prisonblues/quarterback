@@ -5780,7 +5780,11 @@ waits, first come first served. A reservation is an flock on a file in `/tmp/hea
 the kernel ends it however its holder exits: `heavy-slot run -- CMD` execs CMD holding it
 (with `HEAVY_SLOT_GRANT_BYTES`/`HEAVY_SLOT_UNITS` set), and `heavy-slot hold` prints the grant
 as JSON and holds it until its stdin closes. Config is `KEY=VALUE` in `/etc/heavy-slot.conf`,
-then `~/.config/heavy-slot.conf`, then `HEAVY_SLOT_<KEY>`. Usage and exits: `heavy-slot --help`. The queue directory is trusted: only the host's own users (rich, `github-runner` and their agents) write it, so a malformed record is ignored and nothing more is defended against.
+then `~/.config/heavy-slot.conf`, then `HEAVY_SLOT_<KEY>`. `quick_reserve` (0 by default) keeps
+that much of the budget, and of MemAvailable, for jobs that ask with `HEAVY_SLOT_LANE=quick`:
+they queue only behind each other, so a pull request's quick checks never wait for a long suite.
+A quick job may borrow the rest of the box while nothing else waits, never past the reserve while
+something does, and one whose `--min` is bigger than the reserve queues with the rest. Usage and exits: `heavy-slot --help`. The queue directory is trusted: only the host's own users (rich, `github-runner` and their agents) write it, so a malformed record is ignored and nothing more is defended against.
 
 ### `qb-watch-pr` — hear about a PR instead of polling it (#822)
 
