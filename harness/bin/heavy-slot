@@ -11,7 +11,12 @@ A job asks for memory and waits until it fits; see "heavy-slot" in harness/READM
   heavy-slot status [--json]
 
 HEAVY_SLOT_LANE=quick asks from the quick lane: where the host sets `quick_reserve`, that much
-memory is kept for quick jobs, so one never waits behind the long jobs.
+memory is kept for quick jobs, so one never waits behind the long jobs. `quick_users` names the
+only users who may ask (say, the CI runners' user); anyone else's job queues with the rest.
+
+`agent_max` is the most memory one agent's jobs may hold together. Past it that agent's next job
+waits for its own earlier ones, and the queue moves on past it. A job that needs more than that
+by itself runs only while its agent holds nothing else, and gets its --min.
 
 Exits: 0 granted, 2 usage or an unreadable config, meminfo or queue, 3 the min can never fit,
 4 the wait timed out, 126/127 CMD cannot be run. After the exec, `run` exits as CMD does.
@@ -24,6 +29,7 @@ import fcntl
 import json
 import math
 import os
+import pwd
 import re
 import signal
 import sys
@@ -31,8 +37,16 @@ import time
 
 EXIT_USAGE, EXIT_NEVER, EXIT_TIMEOUT = 2, 3, 4
 DEFAULTS = {"dir": "/tmp/heavy-slot", "budget": "", "reserve": "12G", "min_free": "2G",
-            "quick_reserve": "0", "quick_free": ""}
-CONFIG_FILES = ("/etc/heavy-slot.conf", "~/.config/heavy-slot.conf")
+            "quick_reserve": "0", "quick_free": "", "quick_users": "", "agent_max": ""}
+#: What says which agent a job belongs to, the most stable first. A job with none (CI, a
+#: person's terminal) has no agent, and `agent_max` does not apply to it.
+AGENT_KEYS = ("T3CODE_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")
+#: And with none of those set, the process group T3 starts every agent in, Claude, Codex or agy:
+#: a command cannot leave it by clearing a variable. T3's own terminal is a person's.
+GROUP_FILE = "/proc/self/cgroup"
+GROUP_RE = re.compile(r"/(t3code-(?!terminal|preview)[\w-]+)\.scope")
+HOST_CONFIG = "/etc/heavy-slot.conf"
+USER_CONFIG = "~/.config/heavy-slot.conf"
 POLL_SECONDS = 2.0
 #: CPython ignores these at start-up, and an ignored signal survives exec.
 RESET_AT_EXEC = (signal.SIGPIPE, signal.SIGXFSZ)
@@ -63,23 +77,24 @@ def say(text: str) -> None:
         pass
 
 
+def read_config(path: str) -> dict:
+    """The KEY=VALUE lines of one config file that name a setting; none when there is no file."""
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8") as f:
+            lines = [line.split("#", 1)[0].partition("=") for line in f]
+    except FileNotFoundError:
+        return {}
+    return {key.strip(): value.strip() for key, sep, value in lines
+            if sep and key.strip() in DEFAULTS}
+
+
 def load_config(env: dict) -> dict:
-    """DEFAULTS, then each config file's KEY=VALUE lines, then HEAVY_SLOT_<KEY>."""
-    cfg = dict(DEFAULTS)
-    for path in CONFIG_FILES:
-        try:
-            with open(os.path.expanduser(path), encoding="utf-8") as f:
-                lines = f.read().splitlines()
-        except FileNotFoundError:
-            continue
-        for line in lines:
-            key, sep, value = line.split("#", 1)[0].partition("=")
-            if sep and key.strip() in DEFAULTS:
-                cfg[key.strip()] = value.strip()
-    for key in DEFAULTS:
-        if env.get(f"HEAVY_SLOT_{key.upper()}"):
-            cfg[key] = env[f"HEAVY_SLOT_{key.upper()}"]
-    for key in ("budget", "reserve", "min_free", "quick_reserve", "quick_free"):
+    """DEFAULTS, then the user's file, then HEAVY_SLOT_<KEY>, then the host's own file: what that
+    sets is final, or a job could lift the limits it is held to."""
+    given = {key: env.get(f"HEAVY_SLOT_{key.upper()}") for key in DEFAULTS}
+    cfg = {**DEFAULTS, **read_config(USER_CONFIG),
+           **{key: value for key, value in given.items() if value}, **read_config(HOST_CONFIG)}
+    for key in ("budget", "reserve", "min_free", "quick_reserve", "quick_free", "agent_max"):
         if cfg[key]:
             parse_size(cfg[key])
     return cfg
@@ -183,6 +198,41 @@ def _size_of(entry: dict, key: str) -> int:
     return value if type(value) is int and value > 0 else 0
 
 
+def agent_of(env: dict) -> str:
+    named = next((env[key] for key in AGENT_KEYS if env.get(key)), "")
+    if named:
+        return named
+    try:
+        with open(GROUP_FILE, encoding="utf-8") as f:
+            group = GROUP_RE.search(f.read())
+    except OSError:
+        return ""
+    return group.group(1) if group else ""
+
+
+def may_be_quick(cfg: dict) -> bool:
+    users = cfg["quick_users"].replace(",", " ").split()
+    return not users or pwd.getpwuid(os.getuid()).pw_name in users
+
+
+def agent_room(cfg: dict, entry: dict, holders: list[dict]) -> float:
+    """What this entry's agent may still take on top of what its jobs hold already. A job bigger
+    than the limit is let through alone, not refused: a caller that is refused may run anyway,
+    with nothing reserved (lexray's test runner does)."""
+    agent = entry.get("agent")
+    if not cfg["agent_max"] or not agent:
+        return math.inf
+    held = sum(_size_of(h, "bytes") for h in holders if h.get("agent") == agent)
+    limit = parse_size(cfg["agent_max"])
+    return max(0, limit - held) if held else max(limit, _size_of(entry, "min"))
+
+
+def next_in_line(cfg: dict, waiters: list[dict], holders: list[dict]) -> dict | None:
+    """The oldest waiter whose own agent leaves it room: an agent at its limit holds up only
+    itself."""
+    return next((w for w in waiters if _size_of(w, "min") <= agent_room(cfg, w, holders)), None)
+
+
 def room(cfg: dict, env: dict, holders: list[dict], quick: bool = False,
          others_wait: bool = False) -> tuple[int, dict]:
     """What a request may be granted now. `kept` is the quick lane's memory no quick job holds:
@@ -217,7 +267,8 @@ def acquire(args, cfg: dict, env: dict) -> tuple[int, str, int]:
     total = meminfo(env)[0]
     quick_reserve = parse_size(cfg["quick_reserve"])
     # A quick job too big for the lane queues with the rest.
-    quick = env.get("HEAVY_SLOT_LANE") == "quick" and args.min <= quick_reserve
+    quick = (env.get("HEAVY_SLOT_LANE") == "quick" and args.min <= quick_reserve
+             and may_be_quick(cfg))
     lane = "quick" if quick else ""
     # MemAvailable never exceeds MemTotal, so no grant can be bigger than this.
     budget = min(budget_of(cfg, total), total - parse_size(cfg["min_free"]))
@@ -230,7 +281,8 @@ def acquire(args, cfg: dict, env: dict) -> tuple[int, str, int]:
     # CLOCK_MONOTONIC is one clock for every process on the host, and never steps back.
     me = f"wait-{time.monotonic_ns():020d}-{os.getpid()}"
     fields = {"pid": os.getpid(), "uid": os.getuid(), "label": args.label, "min": args.min,
-              "max": args.max, "lane": lane, "since": time.strftime("%Y-%m-%d %H:%M:%S %z")}
+              "max": args.max, "lane": lane, "agent": agent_of(env),
+              "since": time.strftime("%Y-%m-%d %H:%M:%S %z")}
     wait_fd = _publish(d, me, fields)
     deadline = time.monotonic() + args.timeout * 60 if args.timeout else None
     said = False
@@ -243,8 +295,10 @@ def acquire(args, cfg: dict, env: dict) -> tuple[int, str, int]:
                 waiters = [w for w in queue if (w.get("lane") or "") == lane]
                 holders = live(d, "res-")
                 free, why = room(cfg, env, holders, quick, len(waiters) < len(queue))
-                first = bool(waiters) and waiters[0]["file"] == me
-                grant = grant_for(args.min, args.max, args.unit, free) if first else 0
+                head = next_in_line(cfg, waiters, holders)
+                first = head is not None and head["file"] == me
+                own = agent_room(cfg, fields, holders)
+                grant = grant_for(args.min, args.max, args.unit, min(free, own)) if first else 0
                 if grant:
                     name = f"res-{me[5:]}"
                     fd = _publish(d, name, {**fields, "bytes": grant})
@@ -260,7 +314,9 @@ def acquire(args, cfg: dict, env: dict) -> tuple[int, str, int]:
                 say(f"heavy-slot: {args.label} waiting for {fmt(args.min)}: budget "
                     f"{fmt(why['budget'])}, {fmt(why['reserved'])} reserved by "
                     f"{len(holders)} holder(s), {fmt(why['kept'])} kept for quick jobs, "
-                    f"MemAvailable {fmt(why['available'])}, {ahead} ahead")
+                    f"MemAvailable {fmt(why['available'])}, {ahead} ahead"
+                    + (f"; this agent's other jobs hold all it may ({cfg['agent_max']}), so it "
+                       f"waits for one of them" if own < args.min else ""))
                 said = True
             time.sleep(POLL_SECONDS)
     finally:
@@ -318,7 +374,8 @@ def cmd_status(args, cfg, env) -> int:
         for e in entries:
             print(f"  {kind}  {fmt(_size_of(e, size)):>7}  pid {e.get('pid')}  "
                   f"uid {e.get('uid')}  {e.get('label')}  since {e.get('since')}"
-                  f"{'  quick' if e.get('lane') == 'quick' else ''}")
+                  f"{'  quick' if e.get('lane') == 'quick' else ''}"
+                  f"{'  agent ' + str(e['agent'])[:8] if e.get('agent') else ''}")
     return 0
 
 

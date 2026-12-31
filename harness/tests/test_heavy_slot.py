@@ -1,5 +1,6 @@
-"""`heavy-slot` (#874), run for real against a fake meminfo and a private queue. The `box`
-fixture pins every config key, so no host config file can change a result.
+"""`heavy-slot` (#874), run for real against a fake meminfo and a private queue. What runs is a copy
+that reads its host config and its process group from a folder of ours: this host's config would
+beat the settings below, and an agent running these tests would be the agent of every job.
 """
 
 from __future__ import annotations
@@ -8,15 +9,24 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import pwd
 import signal
 import subprocess
 import sys
+import tempfile
 import time
 from pathlib import Path
 
 import pytest
 
-SCRIPT = Path(__file__).resolve().parents[1] / "bin" / "heavy-slot"
+_folder = tempfile.TemporaryDirectory(prefix="heavy-slot-test-")
+HOST_CONFIG, GROUP_FILE = (Path(_folder.name) / name for name in ("host.conf", "cgroup"))
+SCRIPT = Path(_folder.name) / "heavy-slot"
+_text = (Path(__file__).resolve().parents[1] / "bin" / "heavy-slot").read_text(encoding="utf-8")
+for _real, _ours in (("/etc/heavy-slot.conf", HOST_CONFIG), ("/proc/self/cgroup", GROUP_FILE)):
+    assert _text.count(f'= "{_real}"') == 1
+    _text = _text.replace(f'= "{_real}"', f'= "{_ours}"')
+SCRIPT.write_text(_text, encoding="utf-8")
 _loader = importlib.machinery.SourceFileLoader("heavy_slot", str(SCRIPT))
 _spec = importlib.util.spec_from_loader("heavy_slot", _loader)
 hs = importlib.util.module_from_spec(_spec)
@@ -24,6 +34,13 @@ sys.modules["heavy_slot"] = hs
 _loader.exec_module(hs)
 
 G = 1 << 30
+
+
+@pytest.fixture(autouse=True)
+def _no_host_config_or_group():
+    yield
+    HOST_CONFIG.unlink(missing_ok=True)
+    GROUP_FILE.unlink(missing_ok=True)
 
 
 @pytest.fixture
@@ -36,12 +53,13 @@ def box(tmp_path):
                            f"MemAvailable: {int(avail_g * 1048576)} kB\n")
 
     set_mem(16, 12)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("HEAVY_SLOT_")}
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("HEAVY_SLOT_") and k not in hs.AGENT_KEYS}
     pinned = {"dir": str(tmp_path / "q"), "budget": "12G", "reserve": "4G", "min_free": "2G",
-              "quick_reserve": "0", "quick_free": ""}
+              "quick_reserve": "0", "quick_free": "", "quick_users": "", "agent_max": ""}
     env.update({f"HEAVY_SLOT_{k.upper()}": v for k, v in pinned.items()},
                HEAVY_SLOT_MEMINFO=str(meminfo), HOME=str(tmp_path))
-    assert set(pinned) == set(hs.DEFAULTS), "pin every config key, or a host file leaks in"
+    assert set(pinned) == set(hs.DEFAULTS), "pin every config key, or a default leaks in"
     return env, set_mem, tmp_path
 
 
@@ -262,6 +280,83 @@ def test_a_host_that_keeps_nothing_has_one_queue(box):
     assert waiter.wait(timeout=15) == 0
 
 
+def test_only_the_named_users_may_ask_for_the_quick_lane(lanes):
+    env, quick, _, _ = lanes
+    long, _ = hold(env, "--min", "8G")
+    me = pwd.getpwuid(os.getuid()).pw_name
+    ask = ("run", "--min", "2G", "--timeout", "0.05", "--", "true")
+    for users, code in ((f"ci, {me}", 0), ("someone-else", hs.EXIT_TIMEOUT)):
+        assert run({**quick, "HEAVY_SLOT_QUICK_USERS": users}, *ask).returncode == code
+    release(long)
+
+
+@pytest.fixture
+def agents(box):
+    """The 12G box where one agent may hold 6G: (agent a's env, agent b's env, CI's env, tmp)."""
+    env, _, tmp = box
+    env["HEAVY_SLOT_AGENT_MAX"] = "6G"
+    a, b = ({**env, "T3CODE_THREAD_ID": name} for name in ("thread-a", "thread-b"))
+    return a, b, env, tmp
+
+
+def test_one_agents_jobs_together_get_no_more_than_its_limit(agents):
+    a, _, ci, _ = agents
+    first, grant = hold(a, "--min", "2G", "--max", "4G")
+    assert grant["grant_bytes"] == 4 * G
+    second, grant = hold(a, "--min", "1G", "--max", "12G")
+    assert grant["grant_bytes"] == 2 * G
+    r = run(a, "run", "--min", "1G", "--timeout", "0.05", "--", "true")
+    assert r.returncode == hs.EXIT_TIMEOUT and "this agent's other jobs hold all" in r.stderr
+    third, grant = hold(ci, "--min", "1G", "--max", "12G")
+    assert grant["grant_bytes"] == 6 * G, "a job that belongs to no agent has no such limit"
+    for p in (first, second, third):
+        release(p)
+
+
+@pytest.mark.parametrize(("scope", "agent"), [
+    ("t3code-claude-61c24c4b", "t3code-claude-61c24c4b"),
+    ("t3code-codex-0a1b2c3d", "t3code-codex-0a1b2c3d"),
+    ("t3code-acp-0a1b2c3d", "t3code-acp-0a1b2c3d"),
+    ("t3code-terminal-0a1b2c3d", ""),
+    ("app-ghostty-surface-transient-8851", ""),
+])
+def test_an_agent_that_names_no_thread_is_known_by_the_group_t3_started_it_in(scope, agent):
+    GROUP_FILE.write_text("0::/user.slice/user-1000.slice/user@1000.service/app.slice/"
+                          f"app-t3code.slice/app-t3code-agents.slice/{scope}.scope\n")
+    assert hs.agent_of({}) == agent
+    assert hs.agent_of({"T3CODE_THREAD_ID": "thread-a"}) == "thread-a"
+
+
+def test_an_agent_at_its_limit_holds_up_only_itself(agents):
+    a, b, _, tmp = agents
+    first, _ = hold(a, "--min", "6G")
+    own = spawn(a, "run", "--min", "2G", "--", "true", stderr=subprocess.DEVNULL)
+    wait_for(lambda: len(queued(tmp)) == 1, "the agent's second job to queue")
+    other, grant = hold(b, "--min", "2G")
+    assert grant["grant_bytes"] == 2 * G and own.poll() is None
+    release(first)
+    assert own.wait(timeout=15) == 0
+    release(other)
+
+
+def test_a_job_bigger_than_the_limit_runs_when_its_agent_holds_nothing_else(agents):
+    a, _, _, tmp = agents
+    small, _ = hold(a, "--min", "1G")
+    big = spawn(a, "run", "--min", "8G", "--max", "12G", "--", "sh", "-c",
+                'test "$HEAVY_SLOT_GRANT_BYTES" = "$0"', str(8 * G), stderr=subprocess.DEVNULL)
+    wait_for(lambda: len(queued(tmp)) == 1, "the big job to queue")
+    assert big.poll() is None
+    release(small)
+    assert big.wait(timeout=15) == 0, "it gets its min, never more"
+
+
+def test_status_says_which_agent_a_job_belongs_to(agents):
+    a, _, _, _ = agents
+    held, _ = hold(a, "--min", "1G")
+    assert "agent thread-a" in run(a, "status").stdout
+    release(held)
+
+
 def test_status_names_the_quick_jobs_and_what_is_kept(lanes):
     env, quick, _, _ = lanes
     held, _ = hold(quick, "--min", "1G", "--label", "guards")
@@ -318,13 +413,15 @@ def test_a_min_is_rounded_up_to_whole_units(box):
     assert r.returncode == hs.EXIT_NEVER
 
 
-def test_config_files_are_read_in_order_and_the_environment_wins(tmp_path, monkeypatch):
-    etc, user = tmp_path / "etc.conf", tmp_path / "user.conf"
-    etc.write_text("reserve = 10G\nbudget = 40G  # whole box\nmin_free = 1G\nbogus = 1\n")
-    user.write_text("reserve=8G\nmin_free=5G\n")
-    monkeypatch.setattr(hs, "CONFIG_FILES", (str(etc), str(user)))
-    cfg = hs.load_config({"HEAVY_SLOT_MIN_FREE": "3G"})
+def test_the_environment_beats_the_users_file_and_the_hosts_file_beats_both(
+        tmp_path, monkeypatch):
+    user = tmp_path / "user.conf"
+    user.write_text("reserve=8G\nmin_free=5G\nagent_max=60G\n")
+    HOST_CONFIG.write_text("budget = 40G  # whole box\nagent_max = 8G\nbogus = 1\n")
+    monkeypatch.setattr(hs, "USER_CONFIG", str(user))
+    cfg = hs.load_config({"HEAVY_SLOT_MIN_FREE": "3G", "HEAVY_SLOT_AGENT_MAX": "60G"})
     assert (cfg["budget"], cfg["reserve"], cfg["min_free"]) == ("40G", "8G", "3G")
+    assert cfg["agent_max"] == "8G", "or an agent lifts its own limit"
     assert "bogus" not in cfg
 
 
