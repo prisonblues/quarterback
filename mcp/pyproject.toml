@@ -28,6 +28,8 @@ server = ["mcp[cli]>=1.27.0,<2"]
 # than a dependency: a box that only ever tails the board should not have to
 # install a TUI framework to do it.
 tui = ["textual>=1.0"]
+# `qb-t3-host` only. T3 Code takes a rename over its WebSocket API and nowhere else.
+t3 = ["websockets>=13"]
 # Deliberately WITHOUT textual. It was in here, and that made
 # `pytest.importorskip("textual")` in test_board_tui.py decoration — the suite
 # could never run without the framework, so nothing ever proved the tail half
@@ -45,6 +47,7 @@ dev = [
 # so a one-line `board) exec qb-board "$@"` arm in `qb` is all that is needed.
 qb-board = "mcp_server.board.__main__:main"
 qb-t3 = "mcp_server.t3_bridge:main"
+qb-t3-host = "mcp_server.t3_host:main"
 
 [build-system]
 requires = ["hatchling"]

@@ -276,6 +276,8 @@
           # One file, not the tree: `pane.py` is stdlib-only precisely so the parity
           # check can load it by path with no venv, and the suite loads it that way.
           install -Dm644 ${./mcp/mcp_server/pane.py} mcp/mcp_server/pane.py
+          # Read as text by test_t3_host_parity.py, against the hook's half of the name.
+          install -Dm644 ${./mcp/mcp_server/t3_host.py} mcp/mcp_server/t3_host.py
           chmod -R u+w harness
           # test_release_numbers.py is not a harness test and cannot run in this
           # sandbox: it reads CHANGELOG.md, README.md, pyproject.toml, app/main.py
