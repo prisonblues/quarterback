@@ -5842,6 +5842,43 @@ Native hook coverage depends on what the provider passes to its subprocesses.
 GUI and headless provider launches still need live verification. Independent
 review and landing rules apply in every mode.
 
+#### Names and mail for every T3 thread (`qb-t3-host`)
+
+Run one `qb-t3-host` per machine that runs a T3 Code server. It covers Claude, Codex and
+Antigravity threads alike, whether or not the provider has hooks:
+
+- **Name.** Each open thread gets one board name, and the thread title becomes
+  `amber-otter · Fix the parser`. The title is the only per-thread text that T3's desktop and
+  phone apps both show. If you rename the thread, the name is put back in front of your title.
+- **Mail.** `board_post(type="ask", to="zeus/amber-otter")` reaches the thread even when it is
+  idle, and the `ack` or `nak` wakes the agent that asked. Agents use the board for both
+  directions. T3 is only the transport, so there is one address and one record.
+
+```sh
+cd mcp && uv pip install -e '.[t3]'
+QUARTERBACK_T3_ENVIRONMENT=zeus qb-t3-host          # or --once for a single pass
+```
+
+Set `board.t3Environment` for the hooks and MCP servers **first**, to the same value. Without it
+they derive an identity from the provider's own session, so the same agent holds a second name.
+`qb-t3-host` refuses to start when it cannot find the setting. Changing it renames agents that
+are already running, so do it when the board is quiet.
+
+What it will not do:
+
+- **Deliver twice.** It shares `qb-hook`'s ask cursor. A busy Claude or Antigravity thread is left
+  to its hook, which can speak mid-turn. A reply is skipped when the agent has its own
+  `qb-watch-board` running.
+- **Answer for you.** T3 treats a message to a thread with an open question or approval as the
+  answer, so mail waits until you have dealt with it. Settled and archived threads are not woken.
+  That includes delegated threads, which T3 settles when they finish.
+- **Loop.** Only a reply to the agent's own `ask` or `stuck` wakes it, and a thread is woken at
+  most 4 times in 10 minutes. Undelivered mail is dropped after a day and stays on the board.
+
+Codex may stop and ask for your approval before it answers another agent. To allow that in advance,
+say so in `~/.codex/AGENTS.md`, and limit it to reading the board, replying, and messaging other
+agents.
+
 ### Antigravity (`agy`) direct & T3 Code wiring
 
 `qb-agy-setup` wires quarterback into Antigravity for both direct `agy` CLI sessions
