@@ -8,6 +8,7 @@ import importlib.machinery
 import importlib.util
 import json
 import os
+import pwd
 import signal
 import subprocess
 import sys
@@ -36,9 +37,10 @@ def box(tmp_path):
                            f"MemAvailable: {int(avail_g * 1048576)} kB\n")
 
     set_mem(16, 12)
-    env = {k: v for k, v in os.environ.items() if not k.startswith("HEAVY_SLOT_")}
+    env = {k: v for k, v in os.environ.items()
+           if not k.startswith("HEAVY_SLOT_") and k not in hs.AGENT_KEYS}
     pinned = {"dir": str(tmp_path / "q"), "budget": "12G", "reserve": "4G", "min_free": "2G",
-              "quick_reserve": "0", "quick_free": ""}
+              "quick_reserve": "0", "quick_free": "", "quick_users": "", "agent_max": ""}
     env.update({f"HEAVY_SLOT_{k.upper()}": v for k, v in pinned.items()},
                HEAVY_SLOT_MEMINFO=str(meminfo), HOME=str(tmp_path))
     assert set(pinned) == set(hs.DEFAULTS), "pin every config key, or a host file leaks in"
@@ -260,6 +262,69 @@ def test_a_host_that_keeps_nothing_has_one_queue(box):
     assert r.returncode == hs.EXIT_TIMEOUT
     release(first)
     assert waiter.wait(timeout=15) == 0
+
+
+def test_only_the_named_users_may_ask_for_the_quick_lane(lanes):
+    env, quick, _, _ = lanes
+    long, _ = hold(env, "--min", "8G")
+    me = pwd.getpwuid(os.getuid()).pw_name
+    ask = ("run", "--min", "2G", "--timeout", "0.05", "--", "true")
+    for users, code in ((f"ci, {me}", 0), ("someone-else", hs.EXIT_TIMEOUT)):
+        assert run({**quick, "HEAVY_SLOT_QUICK_USERS": users}, *ask).returncode == code
+    release(long)
+
+
+@pytest.fixture
+def agents(box):
+    """The 12G box where one agent may hold 6G: (agent a's env, agent b's env, CI's env, tmp)."""
+    env, _, tmp = box
+    env["HEAVY_SLOT_AGENT_MAX"] = "6G"
+    a, b = ({**env, "T3CODE_THREAD_ID": name} for name in ("thread-a", "thread-b"))
+    return a, b, env, tmp
+
+
+def test_one_agents_jobs_together_get_no_more_than_its_limit(agents):
+    a, _, ci, _ = agents
+    first, grant = hold(a, "--min", "2G", "--max", "4G")
+    assert grant["grant_bytes"] == 4 * G
+    second, grant = hold(a, "--min", "1G", "--max", "12G")
+    assert grant["grant_bytes"] == 2 * G
+    r = run(a, "run", "--min", "1G", "--timeout", "0.05", "--", "true")
+    assert r.returncode == hs.EXIT_TIMEOUT and "this agent's other jobs hold all" in r.stderr
+    third, grant = hold(ci, "--min", "1G", "--max", "12G")
+    assert grant["grant_bytes"] == 6 * G, "a job that belongs to no agent has no such limit"
+    for p in (first, second, third):
+        release(p)
+
+
+def test_an_agent_at_its_limit_holds_up_only_itself(agents):
+    a, b, _, tmp = agents
+    first, _ = hold(a, "--min", "6G")
+    own = spawn(a, "run", "--min", "2G", "--", "true", stderr=subprocess.DEVNULL)
+    wait_for(lambda: len(queued(tmp)) == 1, "the agent's second job to queue")
+    other, grant = hold(b, "--min", "2G")
+    assert grant["grant_bytes"] == 2 * G and own.poll() is None
+    release(first)
+    assert own.wait(timeout=15) == 0
+    release(other)
+
+
+def test_a_job_bigger_than_the_limit_runs_when_its_agent_holds_nothing_else(agents):
+    a, _, _, tmp = agents
+    small, _ = hold(a, "--min", "1G")
+    big = spawn(a, "run", "--min", "8G", "--max", "12G", "--", "sh", "-c",
+                'test "$HEAVY_SLOT_GRANT_BYTES" = "$0"', str(8 * G), stderr=subprocess.DEVNULL)
+    wait_for(lambda: len(queued(tmp)) == 1, "the big job to queue")
+    assert big.poll() is None
+    release(small)
+    assert big.wait(timeout=15) == 0, "it gets its min, never more"
+
+
+def test_status_says_which_agent_a_job_belongs_to(agents):
+    a, _, _, _ = agents
+    held, _ = hold(a, "--min", "1G")
+    assert "agent thread-a" in run(a, "status").stdout
+    release(held)
 
 
 def test_status_names_the_quick_jobs_and_what_is_kept(lanes):

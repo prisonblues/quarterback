@@ -5787,7 +5787,14 @@ A quick job may borrow the rest of the box while nothing else waits, never past 
 something does, and one whose `--min` is bigger than the reserve queues with the rest. `quick_free`
 is how much of `quick_reserve` the other jobs must leave free in MemAvailable (all of it by
 default): set it to one quick job's size on a host whose memory is mostly used outside the queue,
-or the long jobs stop whenever free memory falls below the whole reserve. Usage and exits: `heavy-slot --help`. The queue directory is trusted: only the host's own users (rich, `github-runner` and their agents) write it, so a malformed record is ignored and nothing more is defended against.
+or the long jobs stop whenever free memory falls below the whole reserve. `quick_users`
+names the only users who may ask for the quick lane (everyone by default); on zeus that is the CI
+runners' user, because on 2026-12-31 agents held most of the lane while CI's quick jobs waited.
+`agent_max` is the most one agent's jobs may hold together (no limit by default). The agent is
+`T3CODE_THREAD_ID`, else `CLAUDE_CODE_SESSION_ID`, else `CODEX_THREAD_ID`, so its subagents count
+with it and a job with none, such as CI's, has no limit. An agent at its limit waits for its own
+jobs and holds up nobody else; a job bigger than the limit runs only while its agent holds nothing
+else. Usage and exits: `heavy-slot --help`. The queue directory is trusted: only the host's own users (rich, `github-runner` and their agents) write it, so a malformed record is ignored and nothing more is defended against.
 
 ### `qb-watch-pr` — hear about a PR instead of polling it (#822)
 
