@@ -1,5 +1,4 @@
 import json
-from pathlib import Path
 
 import pytest
 from mcp_server.t3 import ThreadRegistry
@@ -226,9 +225,8 @@ def test_the_environment_name_comes_from_the_site_file(tmp_path, monkeypatch):
     assert environment_name(tmp_path / "absent") == ""
 
 
-def test_the_cursor_file_is_the_one_qb_hook_uses(make):
-    hook = Path(__file__).parents[2] / "harness/bin/qb-hook"
-    assert 'mark="${XDG_RUNTIME_DIR:-/tmp}/qb-asks-$AGENT-$INSTANCE"' in hook.read_text()
+def test_the_cursor_file_is_named_for_the_machine_and_the_board_key(make):
+    """`harness/tests/test_t3_host_parity.py` holds this spelling against qb-hook's."""
     host, _, _ = make(thread())
     session = ThreadRegistry("zeus").session("t1")
     assert host._mark("t1").name == f"qb-asks-zeus-{session}"

@@ -5864,6 +5864,10 @@ they derive an identity from the provider's own session, so the same agent holds
 `qb-t3-host` refuses to start when it cannot find the setting. Changing it renames agents that
 are already running, so do it when the board is quiet.
 
+`qb-claim`, `worktree-lock` and `qb-stage` read the setting from the environment and not from the
+config file, so export it to the T3 server as well. Codex is the opposite case: it passes its MCP
+servers little of the environment, so they need the file.
+
 What it will not do:
 
 - **Deliver twice.** It shares `qb-hook`'s ask cursor. A busy Claude or Antigravity thread is left
