@@ -41,7 +41,12 @@ DEFAULTS = {"dir": "/tmp/heavy-slot", "budget": "", "reserve": "12G", "min_free"
 #: What says which agent a job belongs to, the most stable first. A job with none (CI, a
 #: person's terminal) has no agent, and `agent_max` does not apply to it.
 AGENT_KEYS = ("T3CODE_THREAD_ID", "CLAUDE_CODE_SESSION_ID", "CODEX_THREAD_ID")
-CONFIG_FILES = ("/etc/heavy-slot.conf", "~/.config/heavy-slot.conf")
+#: And with none of those set, the process group T3 starts every agent in, Claude, Codex or agy:
+#: a command cannot leave it by clearing a variable. T3's own terminal is a person's.
+GROUP_FILE = "/proc/self/cgroup"
+GROUP_RE = re.compile(r"/(t3code-(?!terminal|preview)[\w-]+)\.scope")
+HOST_CONFIG = "/etc/heavy-slot.conf"
+USER_CONFIG = "~/.config/heavy-slot.conf"
 POLL_SECONDS = 2.0
 #: CPython ignores these at start-up, and an ignored signal survives exec.
 RESET_AT_EXEC = (signal.SIGPIPE, signal.SIGXFSZ)
@@ -72,22 +77,23 @@ def say(text: str) -> None:
         pass
 
 
+def read_config(path: str) -> dict:
+    """The KEY=VALUE lines of one config file that name a setting; none when there is no file."""
+    try:
+        with open(os.path.expanduser(path), encoding="utf-8") as f:
+            lines = [line.split("#", 1)[0].partition("=") for line in f]
+    except FileNotFoundError:
+        return {}
+    return {key.strip(): value.strip() for key, sep, value in lines
+            if sep and key.strip() in DEFAULTS}
+
+
 def load_config(env: dict) -> dict:
-    """DEFAULTS, then each config file's KEY=VALUE lines, then HEAVY_SLOT_<KEY>."""
-    cfg = dict(DEFAULTS)
-    for path in CONFIG_FILES:
-        try:
-            with open(os.path.expanduser(path), encoding="utf-8") as f:
-                lines = f.read().splitlines()
-        except FileNotFoundError:
-            continue
-        for line in lines:
-            key, sep, value = line.split("#", 1)[0].partition("=")
-            if sep and key.strip() in DEFAULTS:
-                cfg[key.strip()] = value.strip()
-    for key in DEFAULTS:
-        if env.get(f"HEAVY_SLOT_{key.upper()}"):
-            cfg[key] = env[f"HEAVY_SLOT_{key.upper()}"]
+    """DEFAULTS, then the user's file, then HEAVY_SLOT_<KEY>, then the host's own file: what that
+    sets is final, or a job could lift the limits it is held to."""
+    given = {key: env.get(f"HEAVY_SLOT_{key.upper()}") for key in DEFAULTS}
+    cfg = {**DEFAULTS, **read_config(USER_CONFIG),
+           **{key: value for key, value in given.items() if value}, **read_config(HOST_CONFIG)}
     for key in ("budget", "reserve", "min_free", "quick_reserve", "quick_free", "agent_max"):
         if cfg[key]:
             parse_size(cfg[key])
@@ -193,7 +199,15 @@ def _size_of(entry: dict, key: str) -> int:
 
 
 def agent_of(env: dict) -> str:
-    return next((env[key] for key in AGENT_KEYS if env.get(key)), "")
+    named = next((env[key] for key in AGENT_KEYS if env.get(key)), "")
+    if named:
+        return named
+    try:
+        with open(GROUP_FILE, encoding="utf-8") as f:
+            group = GROUP_RE.search(f.read())
+    except OSError:
+        return ""
+    return group.group(1) if group else ""
 
 
 def may_be_quick(cfg: dict) -> bool:
